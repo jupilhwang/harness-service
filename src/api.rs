@@ -36,6 +36,14 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/executions/{id}/cancel", post(cancel_execution))
         .route("/executions/{id}/approve", post(approve_execution))
         .route("/executors", get(list_executors))
+        .route("/overview", get(get_overview))
+        .layer(middleware::from_fn_with_state(state.clone(), require_auth));
+
+    let mcp = Router::new()
+        .route(
+            "/mcp",
+            post(crate::mcp::post_mcp).delete(crate::mcp::delete_mcp),
+        )
         .layer(middleware::from_fn_with_state(
             state.clone(),
             require_auth,
@@ -43,6 +51,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
 
     Router::new()
         .route("/health", get(health))
+        .route("/dashboard", get(crate::dashboard::dashboard_page))
+        .merge(mcp)
         .nest("/v1", v1)
         .with_state(state)
 }
@@ -210,6 +220,10 @@ async fn post_notification_test(
 
 async fn list_executors(State(state): State<Arc<AppState>>) -> Json<Value> {
     Json(json!({ "executors": state.gateway.executor_names() }))
+}
+
+async fn get_overview(State(state): State<Arc<AppState>>) -> Json<Value> {
+    Json(crate::dashboard::overview(&state).await)
 }
 
 async fn post_execution(

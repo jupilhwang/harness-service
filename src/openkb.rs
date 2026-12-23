@@ -17,6 +17,7 @@ pub struct NewBlock {
     pub prediction: Option<String>,
     pub verify_by: Option<String>,
     pub outcome: Option<String>,
+    pub project: Option<String>,
 }
 
 #[async_trait]
@@ -91,6 +92,9 @@ impl OpenKb for CliOpenKb {
         }
         if let Some(o) = &block.outcome {
             args.extend(["--outcome".into(), o.clone()]);
+        }
+        if let Some(p) = &block.project {
+            args.extend(["--scope".into(), "project".into(), "--project".into(), p.clone()]);
         }
         let (ok, stdout, stderr) = self.run(&args).await?;
         if ok {
@@ -208,6 +212,7 @@ impl OpenKb for MemoryOpenKb {
             "prediction": block.prediction,
             "verify_by": block.verify_by,
             "outcome": block.outcome,
+            "project": block.project,
         });
         self.blocks
             .lock()

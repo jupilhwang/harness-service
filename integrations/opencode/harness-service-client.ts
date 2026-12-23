@@ -61,6 +61,25 @@ export function normalizeTaskSignature(text: string): string {
     .slice(0, 160);
 }
 
+const MAX_EVENT_TEXT = 4000;
+
+function clampText(value: string | undefined, max: number): string | undefined {
+  if (typeof value !== "string" || value.length <= max) return value;
+  return value.slice(0, max);
+}
+
+function sanitizeEvent(event: HarnessEvent): HarnessEvent {
+  return {
+    ...event,
+    workspace: event.workspace || process.cwd(),
+    prompt: clampText(event.prompt, MAX_EVENT_TEXT),
+    content: clampText(event.content, MAX_EVENT_TEXT),
+    error: clampText(event.error, MAX_EVENT_TEXT),
+    target: clampText(event.target, 500),
+    task_signature: clampText(event.task_signature, 200),
+  };
+}
+
 export function toolErrorEvent(input: {
   sessionId?: string;
   tool: string;
@@ -188,18 +207,19 @@ export class HarnessServiceClient {
     events: HarnessEvent[],
   ): Promise<{ delivered: boolean; buffered: number; processed?: number }> {
     if (events.length === 0) return { delivered: true, buffered: this.readQueue().length };
-    const pending = [...this.readQueue(), ...events];
+    const sanitized = events.map(sanitizeEvent);
+    const pending = [...this.readQueue().map(sanitizeEvent), ...sanitized];
     const result = await this.tryPost(pending);
     if (result.ok) {
       this.writeQueue([]);
       return { delivered: true, buffered: 0, processed: result.processed };
     }
-    const buffered = this.enqueue(events);
+    const buffered = this.enqueue(sanitized);
     return { delivered: false, buffered };
   }
 
   async flush(): Promise<number> {
-    const pending = this.readQueue();
+    const pending = this.readQueue().map(sanitizeEvent);
     if (pending.length === 0) return 0;
     const result = await this.tryPost(pending);
     if (result.ok) {

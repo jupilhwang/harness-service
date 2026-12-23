@@ -8,6 +8,7 @@
 | `HARNESS_STATE_DB` | `~/.local/state/harness-service/state.sqlite3` | 서비스 SQLite |
 | `HARNESS_AGENTS_DIR` | `~/.agents` | `AGENTS.md`, `skills/` 위치 |
 | `HARNESS_OPENKB_BIN` | `openkb` | openkb CLI 경로 |
+| `HARNESS_OPENKB_MCP_URL` | `http://127.0.0.1:7777/mcp` | `/mcp`에서 프록시할 openkb MCP 엔드포인트 |
 | `HARNESS_OPENCODE_BIN` | `opencode` | OpenCode CLI 경로 (`opencode run <prompt>`) |
 | `HARNESS_CLAUDE_BIN` | `claude` | Claude Code CLI 경로 (`claude -p <prompt>`) |
 | `HARNESS_API_TOKEN` | 없음 | 설정 시 모든 `/v1/*` 요청에 `Authorization: Bearer <token>` 필요 |
@@ -33,6 +34,7 @@
 - `POST /v1/events`: 이벤트 배치/단건 수신 (`event_id` idempotent). 일부 처리 실패 시 `502` + `result`에 상세; 재시도 시 완료 이벤트는 중복 무시.
   - 타입: `tool-error`, `user-correction`, `session-start`, `tool-call`, `session-end`
 - `GET /v1/recall?trigger=session_start|before_task|before_delegate|on_failure[&project=]`
+  - `project` 지정 시 해당 project로 태깅된 블록만 반환(전역/타 프로젝트 블록 제외). 이벤트의 `workspace` basename이 project로 저장된다.
 - `GET /v1/status`
 - `POST /v1/improve` body `{"apply": false|true}`
 - `GET /v1/reviews?filter=all|pending|due`
@@ -44,6 +46,9 @@
 - `POST /v1/executions/{id}/cancel`
 - `POST /v1/executions/{id}/approve` body `{"approve": true|false}`
 - `GET /executors`
+- `GET /dashboard`: 자체 완결 HTML 대시보드 (5초 자동 갱신). `GET /v1/overview` 집계 데이터 사용(service/openkb/compute-use Colima/docker/LLM/Telegram/thin clients/recent jobs).
+- `POST /mcp` (Streamable HTTP JSON-RPC): 클라이언트용 단일 MCP 경계. openkb 도구(`openkb_*`, `ctx_execute`, `workspace` 등)를 프록시하고 `harness_recall`, `harness_status`, `harness_improve`, `harness_reviews`를 제공. `openkb_memory action=recall`은 서비스 recall(project 스코프)로 우회.
+  - OpenCode 설정 예: `"mcp": {"harness-service": {"type": "remote", "url": "http://127.0.0.1:7788/mcp", "enabled": true}}`
 
 ## Telegram Bot
 
@@ -95,8 +100,12 @@
 - 실행 wrapper: `~/.config/harness-service/run.sh`, 환경 파일: `~/.config/harness-service/env` (chmod 600).
 - 상태 DB: `~/.local/state/harness-service/state.sqlite3`.
 - OpenCode adapter 활성화 플래그: `~/.config/harness-service/enabled` (파일이 있으면 플러그인이 `http://127.0.0.1:7788`으로 이벤트 전송; 필요 시 `~/.config/harness-service/token`에 API 토큰).
+- OpenCode MCP 등록: `~/.config/opencode/opencode.jsonc`의 `mcp.harness-service` = `http://127.0.0.1:7788/mcp` (openkb MCP 직접 등록 제거). `HARNESS_API_TOKEN` 설정 시 MCP 요청에도 `Authorization: Bearer` 헤더 필요.
+- Claude/Codex MCP 등록: `~/.claude/settings.json`, `~/.claude/plugins/openkb/.mcp.json`, `~/.codex/config.toml` 모두 `harness-service` = `http://127.0.0.1:7788/mcp`. Claude openkb plugin hook의 직접 openkb 호출은 제거(recall은 `HARNESS_RECALL_INJECT=1`일 때만 서비스 경유).
 - 기존 `com.openkb.improve` launchd는 `launchctl disable` + bootout으로 비활성화됨. 재활성화: `launchctl enable gui/$(id -u)/com.openkb.improve && launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.openkb.improve.plist`.
 - 설정 변경 후 재시작: `launchctl kickstart -k gui/$(id -u)/com.jhwang.harness-service`.
+- LLM executor: 로컬 omlx(`http://127.0.0.1:8001/v1`, `Qwen4-35B-A3B-UD-Q4_K_M`)로 설정됨. API 키는 env 파일에서 파일 참조로 읽고 저장소/문서에 남기지 않는다.
+- compute-use: Colima VM(`brew services start colima`, launch agent `sh.brew.colima`)의 Docker runtime 사용. `DOCKER_CONTEXT=colima`, `HARNESS_COMPUTE_IMAGE=harness-compute:local`(로컬 검증용 이미지; 실제 에이전트 이미지로 교체).
 - OpenCode는 재시작해야 수정된 플러그인/클라이언트가 적용됨.
 
 ## 장애/복구

@@ -583,6 +583,15 @@ impl Db {
         Ok((events as usize, errors as usize, traces as usize))
     }
 
+    pub fn event_payload(&self, event_id: &str) -> rusqlite::Result<String> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT payload FROM events WHERE event_id = ?1",
+            params![event_id],
+            |r| r.get(0),
+        )
+    }
+
     pub fn recent_events(&self, limit: usize) -> rusqlite::Result<Vec<Value>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(

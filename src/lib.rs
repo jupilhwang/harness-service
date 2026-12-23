@@ -1,10 +1,12 @@
 pub mod api;
 pub mod artifact;
+pub mod dashboard;
 pub mod config;
 pub mod db;
 pub mod engine;
 pub mod executors;
 pub mod gateway;
+pub mod mcp;
 pub mod normalize;
 pub mod notify;
 pub mod openkb;

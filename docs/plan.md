@@ -170,6 +170,7 @@ flowchart TB
 - **언어/런타임**: Rust + `axum` + SQLite.
 - **서비스 상태 저장**: 서비스 전용 SQLite (`~/.local/state/harness-service/` 등)에 이벤트 수신 기록, 집계, 작업, 리뷰를 저장하고, memory block/trace/recall은 openkb에 둔다.
 - **openkb 연동**: 초기에는 기존 CLI 어댑터로 시작하고, 필요하면 openkb HTTP API/MCP로 전환한다.
+- **MCP 경계**: 클라이언트(OpenCode 등)는 harness-service `/mcp`만 등록한다. 서비스가 openkb MCP 도구를 프록시하고 recall은 서비스 정책·project 스코프를 적용한다.
 - **마이그레이션**: 기존 `openkb memory improve`의 규칙/스킬 파일 형식과 마커를 그대로 호환한다.
 - **실행 위임**: Rust worker가 제한된 동시성으로 executor를 실행하고 job 상태·로그·결과를 SQLite에 기록한 뒤 Telegram/CLI에 알린다. 장시간 작업은 별도 worker 프로세스로 분리한다.
 - **Executor 전략**: `llm`(직접 LLM API)과 `opencode`(CLI subprocess)를 단일 `Executor` trait로 함께 제공한다. 어느 하나만 택하지 않고, workspace/코딩 작업은 `opencode`가 도구·스킬·파일 편집을 담당하고 단순 질의/요약은 `llm`이 빠르고 저렴하게 처리한다. Claude Code는 같은 trait로 후속 추가. 기존 OpenCode 서버(`*:17777`)에는 의존하지 않는다.

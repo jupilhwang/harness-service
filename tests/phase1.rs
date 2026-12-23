@@ -12,6 +12,7 @@ fn test_config(dir: &std::path::Path) -> Config {
         state_db: dir.join("state/state.sqlite3"),
         agents_dir: dir.join("agents"),
         openkb_bin: "openkb".into(),
+        openkb_mcp_url: "http://127.0.0.1:1/mcp".into(),
         opencode_bin: "opencode".into(),
         claude_bin: "claude".into(),
         api_token: None,

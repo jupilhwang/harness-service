@@ -12,6 +12,7 @@ pub struct AppState {
     pub openkb: Arc<dyn OpenKb>,
     pub gateway: Arc<Gateway>,
     pub telegram: Option<Arc<TelegramClient>>,
+    pub started_at: chrono::DateTime<chrono::Utc>,
 }
 
 pub fn build_state(config: Config, openkb: Arc<dyn OpenKb>) -> Result<Arc<AppState>, String> {
@@ -32,5 +33,6 @@ pub fn build_state(config: Config, openkb: Arc<dyn OpenKb>) -> Result<Arc<AppSta
         openkb,
         gateway,
         telegram,
+        started_at: chrono::Utc::now(),
     }))
 }

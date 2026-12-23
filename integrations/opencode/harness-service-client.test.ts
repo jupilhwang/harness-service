@@ -115,3 +115,24 @@ test("buffer is capped at maxBuffer keeping newest events", async () => {
     ["b", "c"],
   );
 });
+
+test("clamps oversized event text and stamps workspace", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "harness-client-"));
+  const seen: any[] = [];
+  const fetchImpl = (async (_url: string, init?: RequestInit) => {
+    seen.push(JSON.parse(String(init?.body)));
+    return new Response(JSON.stringify({ processed: 1 }), { status: 200 });
+  }) as unknown as typeof fetch;
+  const client = new HarnessServiceClient({
+    baseUrl: "http://example.test",
+    bufferPath: join(dir, "queue.json"),
+    fetchImpl,
+  });
+  await client.sendEvents([
+    { event_id: "e1", type: "user-correction", content: "x".repeat(100000), error: "y".repeat(100000) },
+  ]);
+  const event = seen[0].events[0];
+  assert.equal(event.content.length, 4000);
+  assert.equal(event.error.length, 4000);
+  assert.ok(event.workspace);
+});

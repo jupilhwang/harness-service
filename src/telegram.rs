@@ -140,34 +140,6 @@ async fn handle_message(state: &Arc<AppState>, chat_id: i64, text: &str) -> Stri
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parse_exec_handles_executor_workspace_and_default() {
-        let (ex, ws, prompt) = parse_exec("opencode fix bug");
-        assert_eq!(ex.as_deref(), Some("opencode"));
-        assert_eq!(ws, None);
-        assert_eq!(prompt, "fix bug");
-
-        let (ex, ws, prompt) = parse_exec("opencode /tmp/proj :: fix bug");
-        assert_eq!(ex.as_deref(), Some("opencode"));
-        assert_eq!(ws.as_deref(), Some("/tmp/proj"));
-        assert_eq!(prompt, "fix bug");
-
-        let (ex, ws, prompt) = parse_exec("summarize this");
-        assert_eq!(ex, None);
-        assert_eq!(ws, None);
-        assert_eq!(prompt, "summarize this");
-
-        let (ex, ws, prompt) = parse_exec("llm :: answer me");
-        assert_eq!(ex.as_deref(), Some("llm"));
-        assert_eq!(ws, None);
-        assert_eq!(prompt, "answer me");
-    }
-}
-
 fn parse_exec(body: &str) -> (Option<String>, Option<String>, String) {
     let (left, prompt_after_sep) = match body.split_once("::") {
         Some((l, r)) => (l.trim(), Some(r.trim())),
@@ -193,5 +165,33 @@ fn parse_exec(body: &str) -> (Option<String>, Option<String>, String) {
         (Some(lower), workspace, prompt)
     } else {
         (None, None, body.trim().to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_exec_handles_executor_workspace_and_default() {
+        let (ex, ws, prompt) = parse_exec("opencode fix bug");
+        assert_eq!(ex.as_deref(), Some("opencode"));
+        assert_eq!(ws, None);
+        assert_eq!(prompt, "fix bug");
+
+        let (ex, ws, prompt) = parse_exec("opencode /tmp/proj :: fix bug");
+        assert_eq!(ex.as_deref(), Some("opencode"));
+        assert_eq!(ws.as_deref(), Some("/tmp/proj"));
+        assert_eq!(prompt, "fix bug");
+
+        let (ex, ws, prompt) = parse_exec("summarize this");
+        assert_eq!(ex, None);
+        assert_eq!(ws, None);
+        assert_eq!(prompt, "summarize this");
+
+        let (ex, ws, prompt) = parse_exec("llm :: answer me");
+        assert_eq!(ex.as_deref(), Some("llm"));
+        assert_eq!(ws, None);
+        assert_eq!(prompt, "answer me");
     }
 }

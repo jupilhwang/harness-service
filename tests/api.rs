@@ -3,6 +3,8 @@ use std::os::unix::fs::PermissionsExt;
 use std::sync::Arc;
 use std::time::Duration;
 
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
 use serde_json::{json, Value};
@@ -19,6 +21,7 @@ fn base_config(dir: &std::path::Path) -> Config {
         state_db: dir.join("state/state.sqlite3"),
         agents_dir: dir.join("agents"),
         openkb_bin: "openkb".into(),
+        openkb_mcp_url: "http://127.0.0.1:1/mcp".into(),
         opencode_bin: "opencode".into(),
         claude_bin: "claude".into(),
         api_token: None,
@@ -483,4 +486,260 @@ async fn notification_test_requires_telegram_config() {
         .await
         .unwrap();
     assert_eq!(resp.status(), 400);
+}
+
+#[tokio::test]
+async fn recall_project_scope_excludes_unrelated_global_blocks() {
+    let dir = tempfile::tempdir().unwrap();
+    let (base, _state, client) = start_service(base_config(dir.path())).await;
+    let resp = client
+        .post(format!("{base}/v1/events"))
+        .json(&json!({
+            "events": [
+                {"event_id": "scope-1", "type": "tool-error", "tool": "bash", "target": "a", "error": "boom a", "workspace": "/tmp/harness-service"},
+                {"event_id": "scope-2", "type": "tool-error", "tool": "bash", "target": "b", "error": "boom b", "workspace": "/tmp/other-project"}
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+
+    let scoped: Value = client
+        .get(format!("{base}/v1/recall?trigger=on_failure&project=harness-service"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let blocks = scoped["blocks"].as_array().unwrap();
+    assert_eq!(blocks.len(), 1);
+    assert_eq!(blocks[0]["project"], "harness-service");
+
+    let all: Value = client
+        .get(format!("{base}/v1/recall?trigger=on_failure"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(all["blocks"].as_array().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn mcp_exposes_harness_tools_and_routes_recall_through_service() {
+    let dir = tempfile::tempdir().unwrap();
+    let (base, _state, client) = start_service(base_config(dir.path())).await;
+
+    let list: Value = client
+        .post(format!("{base}/mcp"))
+        .json(&json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let tools = list["result"]["tools"].as_array().unwrap();
+    assert!(tools.iter().any(|t| t["name"] == "harness_recall"));
+    assert!(tools.iter().any(|t| t["name"] == "harness_status"));
+
+    let status = client
+        .post(format!("{base}/mcp"))
+        .json(&json!({
+            "jsonrpc":"2.0","id":2,"method":"tools/call",
+            "params":{"name":"harness_status","arguments":{}}
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(status["result"]["isError"], false);
+    assert!(status["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("\"service\":\"ok\""));
+
+    let recall = client
+        .post(format!("{base}/mcp"))
+        .json(&json!({
+            "jsonrpc":"2.0","id":3,"method":"tools/call",
+            "params":{"name":"openkb_memory","arguments":{"action":"recall","trigger":"before_task","project":"harness-service"}}
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(recall["result"]["isError"], false);
+    let text = recall["result"]["content"][0]["text"].as_str().unwrap();
+    let parsed: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(parsed["project"], "harness-service");
+}
+
+async fn fake_openkb_mcp(headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    let id = body.get("id").cloned().unwrap_or(Value::Null);
+    match body["method"].as_str().unwrap_or("") {
+        "initialize" => {
+            let mut resp = Json(json!({
+                "jsonrpc": "2.0", "id": id,
+                "result": {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "openkb", "version": "test"},
+                    "instructions": "old instructions"
+                }
+            }))
+            .into_response();
+            resp.headers_mut().insert(
+                "mcp-session-id",
+                axum::http::HeaderValue::from_static("fake-session"),
+            );
+            resp
+        }
+        "notifications/initialized" => StatusCode::ACCEPTED.into_response(),
+        "tools/list" => {
+            assert_eq!(
+                headers.get("mcp-session-id").and_then(|v| v.to_str().ok()),
+                Some("fake-session")
+            );
+            Json(json!({
+                "jsonrpc": "2.0", "id": id,
+                "result": {"tools": [{"name": "openkb_search", "description": "search", "inputSchema": {"type": "object"}}]}
+            }))
+            .into_response()
+        }
+        "tools/call" => {
+            assert_eq!(body["params"]["name"], "openkb_search");
+            Json(json!({
+                "jsonrpc": "2.0", "id": id,
+                "result": {"content": [{"type": "text", "text": "proxied"}], "isError": false}
+            }))
+            .into_response()
+        }
+        _ => StatusCode::ACCEPTED.into_response(),
+    }
+}
+
+#[tokio::test]
+async fn mcp_proxies_openkb_with_session_and_merges_tools() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = Router::new().route("/mcp", post(fake_openkb_mcp));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let mut cfg = base_config(dir.path());
+    cfg.openkb_mcp_url = format!("http://{addr}/mcp");
+    let (base, _state, client) = start_service(cfg).await;
+
+    let init = client
+        .post(format!("{base}/mcp"))
+        .json(&json!({
+            "jsonrpc":"2.0","id":1,"method":"initialize",
+            "params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"t","version":"1"}}
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        init.headers().get("mcp-session-id").and_then(|v| v.to_str().ok()),
+        Some("fake-session")
+    );
+    let init_body: Value = init.json().await.unwrap();
+    assert_eq!(init_body["result"]["serverInfo"]["name"], "harness-service");
+
+    let notif = client
+        .post(format!("{base}/mcp"))
+        .header("mcp-session-id", "fake-session")
+        .json(&json!({"jsonrpc":"2.0","method":"notifications/initialized"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(notif.status(), 202);
+
+    let list: Value = client
+        .post(format!("{base}/mcp"))
+        .header("mcp-session-id", "fake-session")
+        .json(&json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let tools = list["result"]["tools"].as_array().unwrap();
+    assert!(tools.iter().any(|t| t["name"] == "openkb_search"));
+    assert!(tools.iter().any(|t| t["name"] == "harness_recall"));
+
+    let call: Value = client
+        .post(format!("{base}/mcp"))
+        .header("mcp-session-id", "fake-session")
+        .json(&json!({
+            "jsonrpc":"2.0","id":3,"method":"tools/call",
+            "params":{"name":"openkb_search","arguments":{"query":"x"}}
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(call["result"]["content"][0]["text"], "proxied");
+}
+
+#[tokio::test]
+async fn oversized_event_text_is_clamped() {
+    let dir = tempfile::tempdir().unwrap();
+    let (base, state, client) = start_service(base_config(dir.path())).await;
+    let big = "x".repeat(100_000);
+    let resp = client
+        .post(format!("{base}/v1/events"))
+        .json(&json!({
+            "event_id": "big-1",
+            "type": "user-correction",
+            "session_id": "s-big",
+            "content": big
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let stored = state.db.event_payload("big-1").unwrap();
+    assert!(stored.chars().count() <= 8000);
+}
+
+#[tokio::test]
+async fn dashboard_page_and_overview_report_all_subsystems() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = base_config(dir.path());
+    cfg.openkb_bin = "false".into();
+    cfg.compute_runtime = "false".into();
+    let (base, _state, client) = start_service(cfg).await;
+
+    let page = client.get(format!("{base}/dashboard")).send().await.unwrap();
+    assert_eq!(page.status(), 200);
+    assert!(page.text().await.unwrap().contains("Harness Service Dashboard"));
+
+    let overview: Value = client
+        .get(format!("{base}/v1/overview"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(overview["service"]["status"], "ok");
+    assert_eq!(overview["openkb"]["ok"], false);
+    assert_eq!(overview["compute"]["docker"]["reachable"], false);
+    assert_eq!(overview["compute"]["colima"]["present"], true);
+    assert_eq!(overview["llm"]["configured"], false);
+    assert_eq!(overview["telegram"]["configured"], false);
+    assert!(overview["clients"]["mcp"].is_array());
 }

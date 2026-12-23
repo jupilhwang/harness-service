@@ -17,4 +17,15 @@
 
 - launchd에 서비스 등록 및 기존 `com.openkb.improve` 중지 (`docs/runbook.md`)
 - OpenCode plugin에서 `HARNESS_SERVICE_URL` 활성화 후 병행 검증
-- 실제 LLM API 키/모델과 compute-use 이미지 설정
+- 실제 LLM API 키/모델: 로컬 omlx `http://127.0.0.1:8001/v1` + `Qwen4-35B-A3B-UD-Q4_K_M` 설정, `llm` executor end-to-end 성공 확인 (`~/.config/harness-service/env`, 키는 파일 참조)
+- compute-use: Colima VM Docker runtime + `harness-compute:local` 이미지 설정, `compute-use` executor end-to-end 성공 확인 (`--network none` 격리). 실제 에이전트 이미지로 교체 필요
+
+## 2026-12-23 — 후속 정리
+
+- [x] recall project 스코프: 이벤트 `workspace` basename을 project로 태깅, `/v1/recall?project=`는 해당 project 블록만 반환 (`tests/api.rs`)
+- [x] openkb 메모리 정리: 자동 캡처 `ErrorPattern_Auto_*` 2,167개 삭제, 기존 블록 프로젝트 재태깅
+- [x] harness-service MCP `/mcp` 추가(openkb 도구 프록시 + harness 도구), OpenCode 설정을 openkb MCP → harness-service MCP로 전환
+- [x] Claude/Codex도 harness-service MCP로 전환, Claude openkb hook의 직접 호출 제거
+- [x] 이벤트 크기 제한(클라이언트 4k/서비스 2k) 및 33MB 적체 큐 정리, stale state DB 카운터/이벤트 초기화
+- [x] 운영 대시보드 `/dashboard` + `/v1/overview` 추가 (service, openkb, Colima/docker, LLM, Telegram, thin clients, jobs/events)
+- [x] LLM executor 로컬 omlx 연동 검증, compute-use Colima VM 전환 및 실행 검증

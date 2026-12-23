@@ -6,6 +6,7 @@ pub struct Config {
     pub state_db: PathBuf,
     pub agents_dir: PathBuf,
     pub openkb_bin: String,
+    pub openkb_mcp_url: String,
     pub opencode_bin: String,
     pub claude_bin: String,
     pub api_token: Option<String>,
@@ -61,6 +62,8 @@ impl Config {
             state_db,
             agents_dir,
             openkb_bin: env_nonempty("HARNESS_OPENKB_BIN").unwrap_or_else(|| "openkb".to_string()),
+            openkb_mcp_url: env_nonempty("HARNESS_OPENKB_MCP_URL")
+                .unwrap_or_else(|| "http://127.0.0.1:7777/mcp".to_string()),
             opencode_bin: env_nonempty("HARNESS_OPENCODE_BIN")
                 .unwrap_or_else(|| "opencode".to_string()),
             claude_bin: env_nonempty("HARNESS_CLAUDE_BIN").unwrap_or_else(|| "claude".to_string()),

@@ -1,0 +1,379 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Harness Service Dashboard</title>
+<style>
+  :root {
+    --bg: #0b0f17;
+    --panel: #121926;
+    --panel-2: #172131;
+    --border: #243044;
+    --text: #e6edf7;
+    --muted: #8a99b3;
+    --accent: #5b9dff;
+    --ok: #35d07f;
+    --warn: #f5b942;
+    --bad: #ff6b6b;
+    --shadow: 0 10px 30px rgba(0, 0, 0, .35);
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: radial-gradient(1200px 600px at 15% -10%, #14233b 0, var(--bg) 55%);
+    color: var(--text);
+    font: 14px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Apple SD Gothic Neo", sans-serif;
+    min-height: 100vh;
+  }
+  header {
+    position: sticky; top: 0; z-index: 5;
+    display: flex; align-items: center; justify-content: space-between; gap: 16px;
+    padding: 16px 24px;
+    background: rgba(11, 15, 23, .82);
+    backdrop-filter: blur(10px);
+    border-bottom: 1px solid var(--border);
+  }
+  h1 { margin: 0; font-size: 18px; letter-spacing: .2px; }
+  .sub { color: var(--muted); font-size: 12px; margin-top: 2px; }
+  .header-right { display: flex; align-items: center; gap: 10px; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 5px 10px; border-radius: 999px;
+    border: 1px solid var(--border); background: var(--panel);
+    font-size: 12px; color: var(--muted); white-space: nowrap;
+  }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
+  .dot.ok { background: var(--ok); box-shadow: 0 0 10px rgba(53, 208, 127, .6); }
+  .dot.warn { background: var(--warn); }
+  .dot.bad { background: var(--bad); }
+  button {
+    border: 1px solid var(--border); background: var(--panel-2); color: var(--text);
+    border-radius: 8px; padding: 7px 12px; cursor: pointer; font-size: 12px;
+  }
+  button:hover { border-color: var(--accent); }
+  main { padding: 20px 24px 40px; max-width: 1500px; margin: 0 auto; }
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+    gap: 16px;
+  }
+  .card {
+    background: linear-gradient(180deg, rgba(23, 33, 49, .92), rgba(18, 25, 38, .92));
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 16px;
+    box-shadow: var(--shadow);
+    min-width: 0;
+  }
+  .card.wide { grid-column: span 2; }
+  @media (max-width: 900px) { .card.wide { grid-column: span 1; } }
+  .card-head {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    margin-bottom: 12px;
+  }
+  .card-title { font-size: 13px; font-weight: 600; letter-spacing: .3px; text-transform: uppercase; color: #b9c7de; }
+  .kv { display: grid; grid-template-columns: 132px 1fr; gap: 6px 10px; font-size: 13px; }
+  .kv dt { color: var(--muted); }
+  .kv dd { margin: 0; word-break: break-word; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 12px; }
+  .muted { color: var(--muted); }
+  .tag {
+    display: inline-flex; align-items: center; gap: 5px;
+    padding: 2px 8px; border-radius: 999px;
+    border: 1px solid var(--border); font-size: 11px; color: var(--muted);
+    background: rgba(255,255,255,.02);
+  }
+  .tag.ok { color: #9df2c3; border-color: rgba(53,208,127,.35); background: rgba(53,208,127,.08); }
+  .tag.warn { color: #ffdc9a; border-color: rgba(245,185,66,.35); background: rgba(245,185,66,.08); }
+  .tag.bad { color: #ffb3b3; border-color: rgba(255,107,107,.35); background: rgba(255,107,107,.08); }
+  .tags { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+  .big { font-size: 26px; font-weight: 700; letter-spacing: .5px; }
+  .stat-row { display: flex; gap: 22px; flex-wrap: wrap; margin: 4px 0 10px; }
+  .stat-label { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: .4px; }
+  table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  th, td { text-align: left; padding: 7px 8px; border-bottom: 1px solid rgba(36,48,68,.65); vertical-align: top; }
+  th { color: var(--muted); font-weight: 500; font-size: 11px; text-transform: uppercase; letter-spacing: .3px; }
+  tr:last-child td { border-bottom: none; }
+  .scroll { max-height: 280px; overflow: auto; }
+  .error { color: #ffb3b3; font-size: 12px; }
+  .progress { height: 8px; background: #0d1420; border-radius: 99px; overflow: hidden; border: 1px solid var(--border); margin-top: 6px; }
+  .progress > div { height: 100%; background: linear-gradient(90deg, var(--accent), #7ee0ff); }
+  .footer { margin-top: 16px; color: var(--muted); font-size: 11px; text-align: right; }
+  .two-col { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  @media (max-width: 600px) { .two-col { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h1>Harness Service</h1>
+    <div class="sub" id="subtitle">불러오는 중…</div>
+  </div>
+  <div class="header-right">
+    <span class="pill"><span class="dot" id="healthDot"></span><span id="healthText">checking</span></span>
+    <button id="refreshBtn" type="button">Refresh</button>
+  </div>
+</header>
+<main>
+  <div class="grid" id="grid"></div>
+  <div class="footer" id="footer"></div>
+</main>
+<script>
+const TOKEN_KEY = "harness_api_token";
+let timer = null;
+
+function esc(v) {
+  return String(v ?? "").replace(/[&<>"']/g, (c) => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+  }[c]));
+}
+function val(v, fallback = "—") {
+  return v === null || v === undefined || v === "" ? fallback : esc(v);
+}
+function boolTag(ok, yes = "OK", no = "DOWN") {
+  return `<span class="tag ${ok ? "ok" : "bad"}"><span class="dot ${ok ? "ok" : "bad"}"></span>${esc(ok ? yes : no)}</span>`;
+}
+function pill(ok, text, warn) {
+  const cls = ok ? "ok" : (warn ? "warn" : "bad");
+  return `<span class="tag ${cls}"><span class="dot ${cls}"></span>${esc(text)}</span>`;
+}
+function kv(rows) {
+  return `<dl class="kv">${rows.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${v}</dd>`).join("")}</dl>`;
+}
+function fmtDuration(secs) {
+  secs = Number(secs || 0);
+  const d = Math.floor(secs / 86400), h = Math.floor((secs % 86400) / 3600), m = Math.floor((secs % 3600) / 60), s = secs % 60;
+  if (d > 0) return `${d}d ${h}h ${m}m`;
+  if (h > 0) return `${h}h ${m}m`;
+  if (m > 0) return `${m}m ${s}s`;
+  return `${s}s`;
+}
+function fmtBytes(n) {
+  n = Number(n || 0);
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / 1024 / 1024).toFixed(2)} MB`;
+}
+function fmtTime(s) {
+  if (!s) return "—";
+  const d = new Date(s);
+  return isNaN(d) ? esc(s) : d.toLocaleString();
+}
+function card(title, badge, body, wide = false) {
+  return `<section class="card${wide ? " wide" : ""}">
+    <div class="card-head"><div class="card-title">${esc(title)}</div><div>${badge || ""}</div></div>
+    ${body}
+  </section>`;
+}
+
+function render(d) {
+  const s = d.service || {};
+  const ok = s.status === "ok";
+  document.getElementById("healthDot").className = `dot ${ok ? "ok" : "bad"}`;
+  document.getElementById("healthText").textContent = ok ? "service ok" : "service down";
+  document.getElementById("subtitle").textContent =
+    `v${val(s.version)} · uptime ${fmtDuration(s.uptime_secs)} · ${val(s.bind)} · 갱신 ${new Date(d.generated_at).toLocaleTimeString()}`;
+  document.getElementById("footer").textContent = `generated ${d.generated_at} · auto refresh 5s`;
+
+  const cards = [];
+
+  // Service
+  const pending = Number(s.pending_rules || 0) + Number(s.pending_skills || 0) + Number(s.pending_reviews || 0);
+  cards.push(card("Service", pill(ok, ok ? "RUNNING" : "DOWN"), `
+    <div class="stat-row">
+      <div><div class="stat-label">Events</div><div class="big">${val(s.events, 0)}</div></div>
+      <div><div class="stat-label">Error fprints</div><div class="big">${val(s.error_fingerprints, 0)}</div></div>
+      <div><div class="stat-label">Task traces</div><div class="big">${val(s.task_traces, 0)}</div></div>
+      <div><div class="stat-label">Pending</div><div class="big">${pending}</div></div>
+    </div>
+    ${kv([
+      ["Bind", `<span class="mono">${val(s.bind)}</span>`],
+      ["Auth token", s.api_token_enabled ? boolTag(true, "ENABLED") : pill(true, "DISABLED (loopback)", true)],
+      ["Auto improve", s.auto_improve ? "on" : "off"],
+      ["Thresholds", `min_errors ${val(s.min_errors)} · min_skills ${val(s.min_skills)}`],
+      ["Scheduler", `${val(s.scheduler_interval_secs)}s`],
+      ["Concurrency / timeout", `${val(s.max_concurrency)} · ${val(s.job_timeout_secs)}s`],
+      ["Workspace roots", (s.workspace_roots || []).length ? (s.workspace_roots || []).map(esc).join(", ") : '<span class="muted">all existing dirs</span>'],
+      ["Pending", `rules ${val(s.pending_rules, 0)} · skills ${val(s.pending_skills, 0)} · reviews ${val(s.pending_reviews, 0)} (due ${val(s.due_reviews, 0)})`],
+    ])}
+  `));
+
+  // OpenKB
+  const kb = d.openkb || {};
+  const emb = kb.embedding || {}, rerank = kb.rerank || {}, qe = kb.query_expansion || {};
+  const kbStatus = kb.ok ? pill(!!emb.reachable, emb.reachable ? "OPENKB OK" : "EMBEDDING DOWN", !emb.reachable) : pill(false, "OPENKB ERROR");
+  const memTotal = Number(kb.memory_total || 0), memActive = Number(kb.memory_active || 0);
+  const memPct = memTotal ? Math.min(100, Math.round(memActive / memTotal * 100)) : 0;
+  cards.push(card("openkb Memory", kbStatus, `
+    ${kb.ok === false ? `<div class="error">${esc(kb.error || "unreachable")}</div>` : `
+    <div class="stat-row">
+      <div><div class="stat-label">Active memory</div><div class="big">${val(kb.memory_active, 0)}</div></div>
+      <div><div class="stat-label">Total</div><div class="big">${val(kb.memory_total, 0)}</div></div>
+      <div><div class="stat-label">Documents</div><div class="big">${val(kb.documents_indexed, 0)}</div></div>
+    </div>
+    <div class="progress"><div style="width:${memPct}%"></div></div>
+    <div class="tags">
+      ${pill(!!emb.reachable, `embedding ${emb.reachable ? "ok" : "down"} · ${emb.latency_ms ?? "?"}ms`, !emb.reachable)}
+      ${pill(!!rerank.reachable, `rerank ${rerank.reachable ? "ok" : "down"} · ${rerank.latency_ms ?? "?"}ms`, !rerank.reachable)}
+      ${pill(!!qe.reachable, `query-exp ${qe.reachable ? "ok" : "down"} · ${qe.latency_ms ?? "?"}ms`, !qe.reachable)}
+    </div>
+    <div class="tags">
+      <span class="tag mono">${val(emb.model)}</span>
+      <span class="tag mono">${val(rerank.model)}</span>
+    </div>`}
+  `));
+
+  // Compute-use
+  const c = d.compute || {};
+  const colima = c.colima || {};
+  const docker = c.docker || {};
+  const computeOk = colima.running && docker.reachable;
+  const containers = c.containers || [];
+  cards.push(card("Compute-use · Colima VM", computeOk ? pill(true, "READY") : pill(false, "NOT READY"), `
+    <div class="two-col">
+      <div>
+        <div class="stat-label">Colima VM</div>
+        <div class="tags">
+          ${colima.running ? pill(true, "running") : pill(false, "stopped")}
+          ${colima.driver ? `<span class="tag">${esc(colima.driver)}</span>` : ""}
+          ${colima.arch ? `<span class="tag">${esc(colima.arch)}</span>` : ""}
+        </div>
+        ${colima.error ? `<div class="error">${esc(colima.error)}</div>` : ""}
+        ${kv([
+          ["Resources", `${val(colima.cpu)} CPU · ${val(colima.memory_gb)} GB RAM · ${val(colima.disk_gb)} GB disk`],
+          ["Runtime", val(colima.runtime || c.runtime)],
+        ])}
+      </div>
+      <div>
+        <div class="stat-label">Docker / Image</div>
+        <div class="tags">
+          ${docker.reachable ? pill(true, `docker ${docker.server_version}`) : pill(false, "docker down")}
+          ${c.configured_image ? pill(!!c.image_present, c.image_present ? "image present" : "image missing", !c.image_present) : pill(false, "no image", true)}
+        </div>
+        ${docker.error ? `<div class="error">${esc(docker.error)}</div>` : ""}
+        ${kv([
+          ["Configured image", `<span class="mono">${val(c.configured_image)}</span>`],
+          ["Network", `<span class="mono">${val(c.network)}</span>`],
+          ["OS", val(docker.os)],
+        ])}
+      </div>
+    </div>
+    <div class="stat-label" style="margin-top:10px">Running containers (${containers.length})</div>
+    <div class="scroll">
+      <table>
+        <thead><tr><th>Name</th><th>Image</th><th>Status</th></tr></thead>
+        <tbody>${containers.length ? containers.map(x => `<tr><td class="mono">${val(x.name)}</td><td class="mono muted">${val(x.image)}</td><td>${val(x.status)}</td></tr>`).join("") : `<tr><td colspan="3" class="muted">no containers</td></tr>`}</tbody>
+      </table>
+    </div>
+  `, true));
+
+  // LLM
+  const llm = d.llm || {};
+  cards.push(card("LLM Executor", llm.configured ? (llm.reachable ? pill(true, "REACHABLE") : pill(false, "UNREACHABLE")) : pill(false, "NOT CONFIGURED", true), `
+    ${kv([
+      ["Configured", llm.configured ? boolTag(true, "YES") : pill(false, "NO", true)],
+      ["Base URL", `<span class="mono">${val(llm.base_url)}</span>`],
+      ["Model", `<span class="mono">${val(llm.model)}</span>`],
+      ["API key", llm.api_key_set ? "set" : "not set"],
+      ["Reachable", llm.reachable ? boolTag(true, "YES") : boolTag(false, "NO")],
+      ["Models visible", val(llm.models)],
+    ])}
+    ${llm.error ? `<div class="error" style="margin-top:8px">${esc(llm.error)}</div>` : ""}
+  `));
+
+  // Telegram
+  const tg = d.telegram || {};
+  cards.push(card("Telegram Bot", tg.configured ? pill(true, tg.polling ? "POLLING" : "CONFIGURED") : pill(false, "DISABLED", true), `
+    ${kv([
+      ["Token", tg.token_set ? boolTag(true, "SET") : pill(false, "MISSING", true)],
+      ["Allowlist", `${val(tg.allowlist_count, 0)} chat(s)`],
+      ["Default chat", tg.chat_id_set ? "set" : "not set"],
+      ["Polling", tg.polling ? boolTag(true, "ACTIVE") : pill(false, "OFF", true)],
+    ])}
+  `));
+
+  // Thin clients
+  const cl = d.clients || {};
+  const mcp = cl.mcp || [];
+  const q = cl.queue || {};
+  cards.push(card("Thin Clients & Events", "", `
+    <div class="tags">
+      ${pill(!!cl.activation_flag, `adapter flag ${cl.activation_flag ? "ON" : "OFF"}`, !cl.activation_flag)}
+      ${pill(!!cl.token_file, `client token ${cl.token_file ? "present" : "none"}`, false)}
+    </div>
+    <div class="stat-label" style="margin-top:10px">MCP registrations (harness-service)</div>
+    <div class="tags">
+      ${mcp.map(m => pill(!!m.configured, `${m.name} ${m.configured ? "→ 7788" : "not set"}`, !m.configured)).join("")}
+    </div>
+    ${kv([
+      ["Event buffer", `<span class="mono">${fmtBytes(q.bytes)}</span> · ${q.events === null || q.events === undefined ? "?" : q.events} queued`],
+      ["Last event", fmtTime(cl.last_event_at)],
+    ])}
+  `));
+
+  // Recent jobs
+  const jobs = d.recent_jobs || [];
+  cards.push(card("Recent Executions", "", `
+    <div class="scroll">
+      <table>
+        <thead><tr><th>ID</th><th>Executor</th><th>Status</th><th>Requester</th><th>Error / Result</th></tr></thead>
+        <tbody>
+          ${jobs.length ? jobs.map(j => `<tr>
+            <td class="mono">${esc(j.id)}<div class="muted">${fmtTime(j.created_at)}</div></td>
+            <td>${val(j.executor)}</td>
+            <td>${pill(j.status === "succeeded", j.status, j.status === "running" || j.status === "queued" || j.status === "waiting_approval")}</td>
+            <td>${val(j.requester)}</td>
+            <td>${j.error ? `<span class="error">${esc(j.error)}</span>` : `<span class="mono muted">${val(j.result)}</span>`}</td>
+          </tr>`).join("") : `<tr><td colspan="5" class="muted">no jobs yet</td></tr>`}
+        </tbody>
+      </table>
+    </div>
+  `, true));
+
+  // Recent events
+  const events = s.recent_events || [];
+  cards.push(card("Recent Events", "", `
+    <div class="scroll">
+      <table>
+        <thead><tr><th>Type</th><th>Event ID</th><th>Session</th><th>Received</th></tr></thead>
+        <tbody>
+          ${events.length ? events.map(e => `<tr>
+            <td>${val(e.type)}</td>
+            <td class="mono muted">${esc(String(e.event_id || "").slice(0, 28))}</td>
+            <td class="mono muted">${esc(String(e.session_id || "—").slice(0, 18))}</td>
+            <td class="muted">${fmtTime(e.received_at)}</td>
+          </tr>`).join("") : `<tr><td colspan="4" class="muted">no events</td></tr>`}
+        </tbody>
+      </table>
+    </div>
+  `));
+
+  document.getElementById("grid").innerHTML = cards.join("");
+}
+
+async function load() {
+  const token = sessionStorage.getItem(TOKEN_KEY) || "";
+  const headers = token ? { Authorization: `Bearer ${token}` } : {};
+  try {
+    const res = await fetch("/v1/overview", { headers });
+    if (res.status === 401) {
+      const entered = prompt("HARNESS_API_TOKEN:");
+      if (entered) sessionStorage.setItem(TOKEN_KEY, entered.trim());
+      return load();
+    }
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    render(await res.json());
+  } catch (err) {
+    document.getElementById("healthDot").className = "dot bad";
+    document.getElementById("healthText").textContent = "unreachable";
+    document.getElementById("subtitle").textContent = `overview fetch failed: ${err}`;
+  }
+}
+
+document.getElementById("refreshBtn").addEventListener("click", load);
+load();
+timer = setInterval(load, 5000);
+</script>
+</body>
+</html>

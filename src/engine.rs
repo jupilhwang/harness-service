@@ -49,14 +49,14 @@ pub struct EventInput {
 #[serde(untagged)]
 pub enum EventRequest {
     Batch { events: Vec<EventInput> },
-    Single(EventInput),
+    Single(Box<EventInput>),
 }
 
 impl EventRequest {
     pub fn into_events(self) -> Vec<EventInput> {
         match self {
             EventRequest::Batch { events } => events,
-            EventRequest::Single(ev) => vec![ev],
+            EventRequest::Single(ev) => vec![*ev],
         }
     }
 }
@@ -67,6 +67,14 @@ pub struct EventsResponse {
     pub duplicates: usize,
     pub processed: usize,
     pub errors: Vec<String>,
+}
+
+fn truncate_chars(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        s.chars().take(max).collect()
+    }
 }
 
 fn event_text(ev: &EventInput) -> String {
@@ -84,11 +92,63 @@ fn event_text(ev: &EventInput) -> String {
         .unwrap_or_default()
 }
 
+fn clamp_event(ev: &mut EventInput) {
+    // Oversized hook payloads (e.g. injected prompt context) must not reach
+    // openkb CLI args or state DB payloads.
+    const MAX_TEXT: usize = 2000;
+    for v in [&mut ev.content, &mut ev.error, &mut ev.prompt]
+        .into_iter()
+        .flatten()
+    {
+        if v.chars().count() > MAX_TEXT {
+            *v = truncate_chars(v, MAX_TEXT);
+        }
+    }
+    if let Some(target) = &mut ev.target {
+        if target.chars().count() > 500 {
+            *target = truncate_chars(target, 500);
+        }
+    }
+}
+
+fn event_project(ev: &EventInput) -> Option<String> {
+    let ws = ev.workspace.as_deref()?.trim().trim_end_matches('/');
+    std::path::Path::new(ws)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::to_string)
+}
+
+fn filter_recall_for_project(mut value: Value, project: &str) -> Value {
+    fn keep_only_project(arr: &mut Vec<Value>, project: &str) {
+        arr.retain(|b| b.get("project").and_then(Value::as_str) == Some(project));
+    }
+    if let Some(obj) = value.as_object_mut() {
+        if let Some(Value::Object(sections)) = obj.get_mut("result") {
+            for section in sections.values_mut() {
+                if let Value::Array(arr) = section {
+                    keep_only_project(arr, project);
+                }
+            }
+        } else {
+            for section in obj.values_mut() {
+                if let Value::Array(arr) = section {
+                    keep_only_project(arr, project);
+                }
+            }
+        }
+    }
+    value
+}
+
 pub async fn ingest_events(state: &AppState, events: Vec<EventInput>) -> EventsResponse {
     let mut resp = EventsResponse::default();
-    for ev in events {
+    for mut ev in events {
+        clamp_event(&mut ev);
         resp.accepted += 1;
-        let payload = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".to_string());
+        let payload = serde_json::to_string(&ev)
+            .map(|p| truncate_chars(&p, 8000))
+            .unwrap_or_else(|_| "{}".to_string());
         let session_id = ev.session_id.as_deref();
         match state
             .db
@@ -263,6 +323,7 @@ async fn process_event(state: &AppState, ev: &EventInput) -> Result<(), String> 
                 prediction: None,
                 verify_by: None,
                 outcome: None,
+                project: event_project(ev),
             };
             state.openkb.memory_set(&block).await?;
             state
@@ -314,6 +375,7 @@ async fn capture_error(
         prediction: None,
         verify_by: None,
         outcome: None,
+        project: event_project(ev),
     };
     state.openkb.memory_set(&block).await?;
     state
@@ -419,6 +481,7 @@ pub async fn run_improve(state: &AppState, apply: bool) -> Result<ImproveReport,
                 prediction: Some(prediction.clone()),
                 verify_by: Some(verify_by.clone()),
                 outcome: Some("pending".into()),
+                project: None,
             };
             match state.openkb.memory_set(&block).await {
                 Ok(()) => {
@@ -549,6 +612,7 @@ pub async fn run_improve(state: &AppState, apply: bool) -> Result<ImproveReport,
                         prediction: Some(prediction.clone()),
                         verify_by: Some(verify_by.clone()),
                         outcome: Some("pending".into()),
+                        project: None,
                     };
                     match state.openkb.memory_set(&block).await {
                         Ok(()) => {
@@ -613,7 +677,12 @@ pub async fn recall(
             TRIGGERS.join("|")
         ));
     }
-    state.openkb.recall(trigger, project).await
+    let mut value = state.openkb.recall(trigger, project).await?;
+    if let Some(project) = project.map(str::trim).filter(|p| !p.is_empty()) {
+        // openkb recall also returns project-less global blocks; scope to the requested project.
+        value = filter_recall_for_project(value, project);
+    }
+    Ok(value)
 }
 
 pub async fn update_review_outcome(
