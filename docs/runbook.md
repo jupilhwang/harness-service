@@ -89,6 +89,16 @@
 4. OpenCode plugin adapter를 켜고(`HARNESS_SERVICE_URL`) 세션 recall/guard/스킬 생성 동작을 확인.
 5. 문제 시 `HARNESS_SERVICE_URL` 제거 + 기존 launchd 재로드로 롤백.
 
+## 로컬 설치 상태 (이 머신)
+
+- launchd: `~/Library/LaunchAgents/com.jhwang.harness-service.plist` (Label `com.jhwang.harness-service`, KeepAlive).
+- 실행 wrapper: `~/.config/harness-service/run.sh`, 환경 파일: `~/.config/harness-service/env` (chmod 600).
+- 상태 DB: `~/.local/state/harness-service/state.sqlite3`.
+- OpenCode adapter 활성화 플래그: `~/.config/harness-service/enabled` (파일이 있으면 플러그인이 `http://127.0.0.1:7788`으로 이벤트 전송; 필요 시 `~/.config/harness-service/token`에 API 토큰).
+- 기존 `com.openkb.improve` launchd는 `launchctl disable` + bootout으로 비활성화됨. 재활성화: `launchctl enable gui/$(id -u)/com.openkb.improve && launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.openkb.improve.plist`.
+- 설정 변경 후 재시작: `launchctl kickstart -k gui/$(id -u)/com.jhwang.harness-service`.
+- OpenCode는 재시작해야 수정된 플러그인/클라이언트가 적용됨.
+
 ## 장애/복구
 
 - openkb 장애: 이벤트는 `processed_at`이 비어 재시도 가능, API는 `502` 반환, 어댑터는 로컬 버퍼에 보관. openkb 복구 후 재전송하면 중복 없이 처리된다.

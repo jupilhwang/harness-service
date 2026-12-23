@@ -5,7 +5,7 @@
  * POST /v1/events and buffered to disk when the service is unavailable;
  * the next call flushes them in order (idempotent by event_id).
  */
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { homedir } from "node:os";
 import { randomUUID } from "node:crypto";
@@ -215,11 +215,15 @@ export class HarnessServiceClient {
     return resp.json();
   }
 
-  async recall(trigger: "session_start" | "before_task" | "before_delegate" | "on_failure") {
-    const resp = await this.fetchImpl(
-      `${this.baseUrl}/v1/recall?trigger=${encodeURIComponent(trigger)}`,
-      { headers: this.headers() },
-    );
+  async recall(
+    trigger: "session_start" | "before_task" | "before_delegate" | "on_failure",
+    project?: string,
+  ) {
+    const query = new URLSearchParams({ trigger });
+    if (project) query.set("project", project);
+    const resp = await this.fetchImpl(`${this.baseUrl}/v1/recall?${query.toString()}`, {
+      headers: this.headers(),
+    });
     if (!resp.ok) throw new Error(`recall failed: ${resp.status}`);
     return resp.json();
   }
@@ -241,4 +245,30 @@ export class HarnessServiceClient {
     if (!resp.ok) throw new Error(`reviews failed: ${resp.status}`);
     return resp.json();
   }
+}
+
+/**
+ * Resolve a client from env, or from the local activation flag
+ * `~/.config/harness-service/enabled` (used by the OpenCode plugin so no
+ * shell profile edit is required). Returns null when disabled.
+ */
+export function getServiceClient(env: NodeJS.ProcessEnv = process.env): HarnessServiceClient | null {
+  const fromEnv = optionsFromEnv(env);
+  if (fromEnv) return new HarnessServiceClient(fromEnv);
+  const home = env.HOME || homedir();
+  const enabledFlag = join(home, ".config", "harness-service", "enabled");
+  try {
+    if (!existsSync(enabledFlag)) return null;
+  } catch {
+    return null;
+  }
+  let token: string | undefined;
+  try {
+    token = readFileSync(join(home, ".config", "harness-service", "token"), "utf8").trim() || undefined;
+  } catch {
+    token = undefined;
+  }
+  const baseUrl =
+    (env.HARNESS_SERVICE_URL ?? "").trim() || "http://127.0.0.1:7788";
+  return new HarnessServiceClient({ baseUrl, token });
 }
