@@ -1,0 +1,117 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import {
+  HarnessServiceClient,
+  configured,
+  correctionEvent,
+  normalizeTaskSignature,
+  optionsFromEnv,
+  sessionEndEvent,
+  sessionStartEvent,
+  toolCallEvent,
+  toolErrorEvent,
+} from "./harness-service-client.ts";
+
+test("enabled only when HARNESS_SERVICE_URL is set", () => {
+  assert.equal(configured({}), false);
+  assert.equal(configured({ HARNESS_SERVICE_URL: "http://127.0.0.1:7788" }), true);
+  const opts = optionsFromEnv({ HARNESS_SERVICE_URL: "http://127.0.0.1:7788/", HARNESS_API_TOKEN: "t" });
+  assert.equal(opts?.baseUrl, "http://127.0.0.1:7788");
+  assert.equal(opts?.token, "t");
+});
+
+test("maps hook inputs to service events", () => {
+  const err = toolErrorEvent({ sessionId: "s1", tool: "bash", target: "build", error: "exit 1" });
+  assert.equal(err.type, "tool-error");
+  assert.equal(err.tool, "bash");
+  assert.ok(err.event_id.startsWith("err_"));
+  assert.equal(correctionEvent("use tabs", "s1").type, "user-correction");
+  assert.equal(normalizeTaskSignature("  Fix   THE bug!! "), "fix the bug");
+  assert.equal(sessionStartEvent("s1", "  Fix   THE bug!! ").task_signature, "fix the bug");
+  assert.equal(toolCallEvent("s1", "bash", false, "boom").success, false);
+  assert.equal(sessionEndEvent("s1", 12).cost_ms, 12);
+});
+
+test("delivers events and clears the buffer", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "harness-client-"));
+  const seen: any[] = [];
+  const fetchImpl = (async (url: string, init?: RequestInit) => {
+    seen.push({ url, headers: init?.headers, body: JSON.parse(String(init?.body)) });
+    return new Response(JSON.stringify({ processed: 1 }), { status: 200 });
+  }) as unknown as typeof fetch;
+  const client = new HarnessServiceClient({
+    baseUrl: "http://example.test",
+    token: "secret",
+    bufferPath: join(dir, "queue.json"),
+    fetchImpl,
+  });
+  const result = await client.sendEvents([toolErrorEvent({ tool: "bash", error: "exit 1" })]);
+  assert.equal(result.delivered, true);
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0].url, "http://example.test/v1/events");
+  assert.equal(seen[0].headers.authorization, "Bearer secret");
+  assert.equal(seen[0].body.events.length, 1);
+  assert.deepEqual(JSON.parse(readFileSync(join(dir, "queue.json"), "utf8")), []);
+});
+
+test("buffers on outage and flushes idempotently on recovery", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "harness-client-"));
+  const bufferPath = join(dir, "queue.json");
+  let down = true;
+  const deliveredBatches: any[][] = [];
+  const fetchImpl = (async (_url: string, init?: RequestInit) => {
+    if (down) throw new Error("unreachable");
+    deliveredBatches.push(JSON.parse(String(init?.body)).events);
+    return new Response(JSON.stringify({ processed: 2 }), { status: 200 });
+  }) as unknown as typeof fetch;
+  const client = new HarnessServiceClient({
+    baseUrl: "http://example.test",
+    bufferPath,
+    maxBuffer: 10,
+    fetchImpl,
+  });
+  const e1 = toolErrorEvent({ eventId: "e1", tool: "bash", error: "x" });
+  const first = await client.sendEvents([e1]);
+  assert.equal(first.delivered, false);
+  assert.equal(first.buffered, 1);
+  assert.equal(JSON.parse(readFileSync(bufferPath, "utf8"))[0].event_id, "e1");
+
+  // retry while still down keeps single copy (pending = queue + new)
+  await client.sendEvents([toolErrorEvent({ eventId: "e2", tool: "bash", error: "y" })]);
+  assert.equal(JSON.parse(readFileSync(bufferPath, "utf8")).length, 2);
+
+  down = false;
+  const flushed = await client.flush();
+  assert.equal(flushed, 0);
+  assert.equal(deliveredBatches[0].length, 2);
+  assert.deepEqual(
+    deliveredBatches[0].map((e) => e.event_id),
+    ["e1", "e2"],
+  );
+  assert.deepEqual(JSON.parse(readFileSync(bufferPath, "utf8")), []);
+});
+
+test("buffer is capped at maxBuffer keeping newest events", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "harness-client-"));
+  const bufferPath = join(dir, "queue.json");
+  const fetchImpl = (async () => {
+    throw new Error("down");
+  }) as unknown as typeof fetch;
+  const client = new HarnessServiceClient({
+    baseUrl: "http://example.test",
+    bufferPath,
+    maxBuffer: 2,
+    fetchImpl,
+  });
+  for (const id of ["a", "b", "c"]) {
+    await client.sendEvents([toolErrorEvent({ eventId: id, tool: "bash", error: "x" })]);
+  }
+  assert.deepEqual(
+    JSON.parse(readFileSync(bufferPath, "utf8")).map((e: any) => e.event_id),
+    ["b", "c"],
+  );
+});

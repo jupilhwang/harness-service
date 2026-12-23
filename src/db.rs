@@ -1,0 +1,748 @@
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use chrono::{Duration, Utc};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+#[derive(Clone)]
+pub struct Db {
+    conn: Arc<Mutex<Connection>>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Job {
+    pub id: String,
+    pub idempotency_key: Option<String>,
+    pub executor: String,
+    pub prompt: String,
+    pub workspace: Option<String>,
+    pub status: String,
+    pub approval_required: bool,
+    pub approved: Option<bool>,
+    pub result: Option<String>,
+    pub error: Option<String>,
+    pub exit_code: Option<i32>,
+    pub requester: Option<String>,
+    pub options: Value,
+    pub created_at: String,
+    pub started_at: Option<String>,
+    pub finished_at: Option<String>,
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct Review {
+    pub id: i64,
+    pub kind: String,
+    pub label: Option<String>,
+    pub title: String,
+    pub prediction: Option<String>,
+    pub verify_by: Option<String>,
+    pub outcome: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct Promotion {
+    pub label: String,
+    pub kind: String,
+    pub key: String,
+    pub created_at: String,
+    pub verify_by: Option<String>,
+    pub outcome: Option<String>,
+    pub detail: Option<String>,
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct Counter {
+    pub kind: String,
+    pub key: String,
+    pub tool: String,
+    pub target: String,
+    pub error: String,
+    pub successes: usize,
+    pub failures: usize,
+    pub updated_at: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct SessionState {
+    pub task_signature: String,
+    pub tools: Vec<String>,
+    pub tool_calls: usize,
+    pub errors: usize,
+    pub started_at: String,
+}
+
+pub fn now_rfc3339() -> String {
+    Utc::now().to_rfc3339()
+}
+
+pub fn today() -> String {
+    Utc::now().format("%Y-%m-%d").to_string()
+}
+
+pub fn date_plus_days(days: i64) -> String {
+    (Utc::now() + Duration::days(days))
+        .format("%Y-%m-%d")
+        .to_string()
+}
+
+fn row_to_job(row: &rusqlite::Row<'_>) -> rusqlite::Result<Job> {
+    let options_text: String = row.get("options").unwrap_or_else(|_| "{}".to_string());
+    Ok(Job {
+        id: row.get("id")?,
+        idempotency_key: row.get("idempotency_key")?,
+        executor: row.get("executor")?,
+        prompt: row.get("prompt")?,
+        workspace: row.get("workspace")?,
+        status: row.get("status")?,
+        approval_required: row.get::<_, i64>("approval_required")? != 0,
+        approved: row.get::<_, Option<i64>>("approved")?.map(|v| v != 0),
+        result: row.get("result")?,
+        error: row.get("error")?,
+        exit_code: row.get("exit_code")?,
+        requester: row.get("requester")?,
+        options: serde_json::from_str(&options_text).unwrap_or(Value::Null),
+        created_at: row.get("created_at")?,
+        started_at: row.get("started_at")?,
+        finished_at: row.get("finished_at")?,
+    })
+}
+
+impl Db {
+    pub fn open(path: &Path) -> rusqlite::Result<Self> {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let conn = Connection::open(path)?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        let db = Self {
+            conn: Arc::new(Mutex::new(conn)),
+        };
+        db.migrate()?;
+        Ok(db)
+    }
+
+    pub fn open_in_memory() -> rusqlite::Result<Self> {
+        let conn = Connection::open_in_memory()?;
+        let db = Self {
+            conn: Arc::new(Mutex::new(conn)),
+        };
+        db.migrate()?;
+        Ok(db)
+    }
+
+    fn migrate(&self) -> rusqlite::Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS events (
+                event_id TEXT PRIMARY KEY,
+                kind TEXT NOT NULL,
+                session_id TEXT,
+                payload TEXT NOT NULL,
+                received_at TEXT NOT NULL,
+                processed_at TEXT
+            );
+            CREATE TABLE IF NOT EXISTS counters (
+                kind TEXT NOT NULL,
+                key TEXT NOT NULL,
+                tool TEXT NOT NULL DEFAULT '',
+                target TEXT NOT NULL DEFAULT '',
+                error TEXT NOT NULL DEFAULT '',
+                successes INTEGER NOT NULL DEFAULT 0,
+                failures INTEGER NOT NULL DEFAULT 0,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (kind, key)
+            );
+            CREATE TABLE IF NOT EXISTS sessions (
+                session_id TEXT PRIMARY KEY,
+                task_signature TEXT NOT NULL,
+                tools TEXT NOT NULL DEFAULT '[]',
+                tool_calls INTEGER NOT NULL DEFAULT 0,
+                errors INTEGER NOT NULL DEFAULT 0,
+                started_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS promotions (
+                label TEXT PRIMARY KEY,
+                kind TEXT NOT NULL,
+                key TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                verify_by TEXT,
+                outcome TEXT,
+                detail TEXT
+            );
+            CREATE TABLE IF NOT EXISTS reviews (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                kind TEXT NOT NULL,
+                label TEXT,
+                title TEXT NOT NULL,
+                prediction TEXT,
+                verify_by TEXT,
+                outcome TEXT NOT NULL DEFAULT 'pending',
+                notes TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS jobs (
+                id TEXT PRIMARY KEY,
+                idempotency_key TEXT UNIQUE,
+                executor TEXT NOT NULL,
+                prompt TEXT NOT NULL,
+                workspace TEXT,
+                status TEXT NOT NULL,
+                approval_required INTEGER NOT NULL DEFAULT 0,
+                approved INTEGER,
+                result TEXT,
+                error TEXT,
+                exit_code INTEGER,
+                requester TEXT,
+                options TEXT NOT NULL DEFAULT '{}',
+                created_at TEXT NOT NULL,
+                started_at TEXT,
+                finished_at TEXT
+            );
+            CREATE TABLE IF NOT EXISTS job_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                job_id TEXT NOT NULL,
+                stream TEXT NOT NULL,
+                line TEXT NOT NULL,
+                at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS notifications (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                kind TEXT NOT NULL,
+                dedupe_key TEXT UNIQUE,
+                payload TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                sent_at TEXT
+            );
+            "#,
+        )
+    }
+
+    pub fn insert_event(
+        &self,
+        event_id: &str,
+        kind: &str,
+        session_id: Option<&str>,
+        payload: &str,
+    ) -> rusqlite::Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let changed = conn.execute(
+            "INSERT OR IGNORE INTO events (event_id, kind, session_id, payload, received_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![event_id, kind, session_id, payload, now_rfc3339()],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Returns true when the event has finished processing before.
+    pub fn event_was_processed(&self, event_id: &str) -> rusqlite::Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let processed: Option<Option<String>> = conn
+            .query_row(
+                "SELECT processed_at FROM events WHERE event_id = ?1",
+                params![event_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(matches!(processed, Some(Some(_))))
+    }
+
+    pub fn mark_event_processed(&self, event_id: &str) -> rusqlite::Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE events SET processed_at = ?1 WHERE event_id = ?2",
+            params![now_rfc3339(), event_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn error_count(&self, fingerprint: &str) -> rusqlite::Result<usize> {
+        let conn = self.conn.lock().unwrap();
+        let count: Option<i64> = conn
+            .query_row(
+                "SELECT COUNT(*) FROM counters WHERE kind = 'error_fingerprint' AND key = ?1",
+                params![fingerprint],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(count.unwrap_or(0) as usize)
+    }
+
+    pub fn bump_error_counter(
+        &self,
+        fingerprint: &str,
+        tool: &str,
+        target: &str,
+        error: &str,
+    ) -> rusqlite::Result<usize> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO counters (kind, key, tool, target, error, failures, updated_at)
+             VALUES ('error_fingerprint', ?1, ?2, ?3, ?4, 1, ?5)
+             ON CONFLICT(kind, key) DO UPDATE SET
+               tool = excluded.tool,
+               target = excluded.target,
+               error = excluded.error,
+               failures = counters.failures + 1,
+               updated_at = excluded.updated_at",
+            params![fingerprint, tool, target, error, now_rfc3339()],
+        )?;
+        let failures: i64 = conn.query_row(
+            "SELECT failures FROM counters WHERE kind = 'error_fingerprint' AND key = ?1",
+            params![fingerprint],
+            |r| r.get(0),
+        )?;
+        Ok(failures as usize)
+    }
+
+    pub fn upsert_session(
+        &self,
+        session_id: &str,
+        task_signature: &str,
+    ) -> rusqlite::Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO sessions (session_id, task_signature, tools, tool_calls, errors, started_at)
+             VALUES (?1, ?2, '[]', 0, 0, ?3)
+             ON CONFLICT(session_id) DO UPDATE SET task_signature = excluded.task_signature",
+            params![session_id, task_signature, now_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_session(&self, session_id: &str) -> rusqlite::Result<Option<SessionState>> {
+        let conn = self.conn.lock().unwrap();
+        let row = conn
+            .query_row(
+                "SELECT task_signature, tools, tool_calls, errors, started_at FROM sessions WHERE session_id = ?1",
+                params![session_id],
+                |r| {
+                    let tools_text: String = r.get(1)?;
+                    Ok(SessionState {
+                        task_signature: r.get(0)?,
+                        tools: serde_json::from_str(&tools_text).unwrap_or_default(),
+                        tool_calls: r.get::<_, i64>(2)? as usize,
+                        errors: r.get::<_, i64>(3)? as usize,
+                        started_at: r.get(4)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn record_session_tool(
+        &self,
+        session_id: &str,
+        tool: &str,
+        error: bool,
+    ) -> rusqlite::Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let existing: Option<(String, i64, i64)> = conn
+            .query_row(
+                "SELECT tools, tool_calls, errors FROM sessions WHERE session_id = ?1",
+                params![session_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((tools_text, calls, errors)) = existing else {
+            return Ok(());
+        };
+        let mut tools: Vec<String> = serde_json::from_str(&tools_text).unwrap_or_default();
+        let cleaned: String = tool
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+            .take(40)
+            .collect();
+        if !cleaned.is_empty() && !tools.contains(&cleaned) {
+            tools.push(cleaned);
+        }
+        let tools_json = serde_json::to_string(&tools).unwrap_or_else(|_| "[]".to_string());
+        conn.execute(
+            "UPDATE sessions SET tools = ?1, tool_calls = ?2, errors = ?3 WHERE session_id = ?4",
+            params![tools_json, calls + 1, errors + if error { 1 } else { 0 }, session_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_session(&self, session_id: &str) -> rusqlite::Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM sessions WHERE session_id = ?1", params![session_id])?;
+        Ok(())
+    }
+
+    pub fn bump_trace_counter(
+        &self,
+        task_signature: &str,
+        success: bool,
+        tool: &str,
+        strategy: &str,
+    ) -> rusqlite::Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let inc = if success { "successes" } else { "failures" };
+        conn.execute(
+            &format!(
+                "INSERT INTO counters (kind, key, tool, target, error, successes, failures, updated_at)
+                 VALUES ('task_trace', ?1, ?2, ?3, '', ?4, ?5, ?6)
+                 ON CONFLICT(kind, key) DO UPDATE SET
+                   {inc} = counters.{inc} + 1,
+                   tool = excluded.tool,
+                   target = CASE WHEN length(excluded.target) > 0 THEN excluded.target ELSE counters.target END,
+                   updated_at = excluded.updated_at"
+            ),
+            params![
+                task_signature,
+                tool,
+                strategy,
+                if success { 1 } else { 0 },
+                if success { 0 } else { 1 },
+                now_rfc3339()
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn counters(&self, kind: &str) -> rusqlite::Result<Vec<Counter>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT kind, key, tool, target, error, successes, failures, updated_at
+             FROM counters WHERE kind = ?1 ORDER BY key",
+        )?;
+        let rows = stmt.query_map(params![kind], |r| {
+            Ok(Counter {
+                kind: r.get(0)?,
+                key: r.get(1)?,
+                tool: r.get(2)?,
+                target: r.get(3)?,
+                error: r.get(4)?,
+                successes: r.get::<_, i64>(5)? as usize,
+                failures: r.get::<_, i64>(6)? as usize,
+                updated_at: r.get(7)?,
+            })
+        })?;
+        rows.collect()
+    }
+
+    pub fn get_promotion(&self, label: &str) -> rusqlite::Result<Option<Promotion>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT label, kind, key, created_at, verify_by, outcome, detail FROM promotions WHERE label = ?1",
+            params![label],
+            |r| {
+                Ok(Promotion {
+                    label: r.get(0)?,
+                    kind: r.get(1)?,
+                    key: r.get(2)?,
+                    created_at: r.get(3)?,
+                    verify_by: r.get(4)?,
+                    outcome: r.get(5)?,
+                    detail: r.get(6)?,
+                })
+            },
+        )
+        .optional()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_promotion(
+        &self,
+        label: &str,
+        kind: &str,
+        key: &str,
+        verify_by: Option<&str>,
+        outcome: Option<&str>,
+        detail: Option<&str>,
+    ) -> rusqlite::Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO promotions (label, kind, key, created_at, verify_by, outcome, detail)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(label) DO UPDATE SET
+               verify_by = excluded.verify_by,
+               outcome = excluded.outcome,
+               detail = excluded.detail",
+            params![label, kind, key, now_rfc3339(), verify_by, outcome, detail],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_promotion_outcome(&self, label: &str, outcome: &str) -> rusqlite::Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE promotions SET outcome = ?1 WHERE label = ?2",
+            params![outcome, label],
+        )?;
+        Ok(())
+    }
+
+    pub fn create_review(
+        &self,
+        kind: &str,
+        label: &str,
+        title: &str,
+        prediction: &str,
+        verify_by: &str,
+    ) -> rusqlite::Result<i64> {
+        let conn = self.conn.lock().unwrap();
+        if let Some(id) = conn
+            .query_row(
+                "SELECT id FROM reviews WHERE kind = ?1 AND label = ?2 AND outcome = 'pending'",
+                params![kind, label],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?
+        {
+            return Ok(id);
+        }
+        let now = now_rfc3339();
+        conn.execute(
+            "INSERT INTO reviews (kind, label, title, prediction, verify_by, outcome, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'pending', ?6, ?7)",
+            params![kind, label, title, prediction, verify_by, now, now],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    pub fn list_reviews(&self, filter: &str) -> rusqlite::Result<Vec<Review>> {
+        let conn = self.conn.lock().unwrap();
+        let now_today = today();
+        let sql = match filter {
+            "due" => "SELECT id, kind, label, title, prediction, verify_by, outcome, created_at, updated_at FROM reviews WHERE outcome = 'pending' AND verify_by IS NOT NULL AND verify_by <= ?1 ORDER BY id",
+            "pending" => "SELECT id, kind, label, title, prediction, verify_by, outcome, created_at, updated_at FROM reviews WHERE outcome = 'pending' ORDER BY id",
+            _ => "SELECT id, kind, label, title, prediction, verify_by, outcome, created_at, updated_at FROM reviews ORDER BY id",
+        };
+        let mut stmt = conn.prepare(sql)?;
+        fn map_review(r: &rusqlite::Row<'_>) -> rusqlite::Result<Review> {
+            Ok(Review {
+                id: r.get(0)?,
+                kind: r.get(1)?,
+                label: r.get(2)?,
+                title: r.get(3)?,
+                prediction: r.get(4)?,
+                verify_by: r.get(5)?,
+                outcome: r.get(6)?,
+                created_at: r.get(7)?,
+                updated_at: r.get(8)?,
+            })
+        }
+        let rows: Vec<Review> = if filter == "due" {
+            stmt.query_map(params![now_today], map_review)?.collect::<rusqlite::Result<_>>()?
+        } else {
+            stmt.query_map([], map_review)?.collect::<rusqlite::Result<_>>()?
+        };
+        Ok(rows)
+    }
+
+    pub fn get_review(&self, id: i64) -> rusqlite::Result<Option<Review>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT id, kind, label, title, prediction, verify_by, outcome, created_at, updated_at FROM reviews WHERE id = ?1",
+            params![id],
+            |r| {
+                Ok(Review {
+                    id: r.get(0)?,
+                    kind: r.get(1)?,
+                    label: r.get(2)?,
+                    title: r.get(3)?,
+                    prediction: r.get(4)?,
+                    verify_by: r.get(5)?,
+                    outcome: r.get(6)?,
+                    created_at: r.get(7)?,
+                    updated_at: r.get(8)?,
+                })
+            },
+        )
+        .optional()
+    }
+
+    pub fn update_review_outcome(&self, id: i64, outcome: &str, notes: Option<&str>) -> rusqlite::Result<Option<Review>> {
+        let conn = self.conn.lock().unwrap();
+        let changed = conn.execute(
+            "UPDATE reviews SET outcome = ?1, notes = COALESCE(?2, notes), updated_at = ?3 WHERE id = ?4",
+            params![outcome, notes, now_rfc3339(), id],
+        )?;
+        drop(conn);
+        if changed == 0 {
+            Ok(None)
+        } else {
+            self.get_review(id)
+        }
+    }
+
+    pub fn status_counts(&self) -> rusqlite::Result<(usize, usize, usize)> {
+        let conn = self.conn.lock().unwrap();
+        let events: i64 = conn.query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))?;
+        let errors: i64 = conn.query_row("SELECT COUNT(*) FROM counters WHERE kind='error_fingerprint'", [], |r| r.get(0))?;
+        let traces: i64 = conn.query_row("SELECT COUNT(*) FROM counters WHERE kind='task_trace'", [], |r| r.get(0))?;
+        Ok((events as usize, errors as usize, traces as usize))
+    }
+
+    pub fn recent_events(&self, limit: usize) -> rusqlite::Result<Vec<Value>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT event_id, kind, session_id, received_at, processed_at FROM events ORDER BY received_at DESC, rowid DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |r| {
+            Ok(serde_json::json!({
+                "event_id": r.get::<_, String>(0)?,
+                "type": r.get::<_, String>(1)?,
+                "session_id": r.get::<_, Option<String>>(2)?,
+                "received_at": r.get::<_, String>(3)?,
+                "processed_at": r.get::<_, Option<String>>(4)?,
+            }))
+        })?;
+        rows.collect()
+    }
+
+    // ---- jobs ----
+    pub fn find_job_by_idempotency(&self, key: &str) -> rusqlite::Result<Option<Job>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT * FROM jobs WHERE idempotency_key = ?1",
+            params![key],
+            row_to_job,
+        )
+        .optional()
+    }
+
+    pub fn insert_job(&self, job: &Job) -> rusqlite::Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO jobs (id, idempotency_key, executor, prompt, workspace, status, approval_required, approved, result, error, exit_code, requester, options, created_at, started_at, finished_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+            params![
+                job.id,
+                job.idempotency_key,
+                job.executor,
+                job.prompt,
+                job.workspace,
+                job.status,
+                if job.approval_required { 1 } else { 0 },
+                job.approved.map(|v| if v { 1 } else { 0 }),
+                job.result,
+                job.error,
+                job.exit_code,
+                job.requester,
+                serde_json::to_string(&job.options).unwrap_or_else(|_| "{}".to_string()),
+                job.created_at,
+                job.started_at,
+                job.finished_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_job(&self, id: &str) -> rusqlite::Result<Option<Job>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row("SELECT * FROM jobs WHERE id = ?1", params![id], row_to_job)
+            .optional()
+    }
+
+    pub fn list_jobs(&self, limit: usize) -> rusqlite::Result<Vec<Job>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT * FROM jobs ORDER BY created_at DESC, rowid DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], row_to_job)?;
+        rows.collect()
+    }
+
+    pub fn job_status_counts(&self) -> rusqlite::Result<std::collections::BTreeMap<String, usize>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT status, COUNT(*) FROM jobs GROUP BY status")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+        let mut map = std::collections::BTreeMap::new();
+        for row in rows {
+            let (status, count) = row?;
+            map.insert(status, count as usize);
+        }
+        Ok(map)
+    }
+
+    pub fn mark_job_running(&self, id: &str) -> rusqlite::Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE jobs SET status = 'running', started_at = ?1 WHERE id = ?2",
+            params![now_rfc3339(), id],
+        )?;
+        Ok(())
+    }
+
+    pub fn finish_job(
+        &self,
+        id: &str,
+        status: &str,
+        result: Option<&str>,
+        error: Option<&str>,
+        exit_code: Option<i32>,
+    ) -> rusqlite::Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE jobs SET status = ?1, result = ?2, error = ?3, exit_code = ?4, finished_at = ?5 WHERE id = ?6",
+            params![status, result, error, exit_code, now_rfc3339(), id],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_job_approval(&self, id: &str, approved: bool) -> rusqlite::Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE jobs SET approved = ?1 WHERE id = ?2",
+            params![if approved { 1 } else { 0 }, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_job_status(&self, id: &str, status: &str) -> rusqlite::Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE jobs SET status = ?1 WHERE id = ?2",
+            params![status, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn add_job_log(&self, job_id: &str, stream: &str, line: &str) -> rusqlite::Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO job_logs (job_id, stream, line, at) VALUES (?1, ?2, ?3, ?4)",
+            params![job_id, stream, line, now_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    pub fn job_logs(&self, job_id: &str) -> rusqlite::Result<Vec<Value>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT stream, line, at FROM job_logs WHERE job_id = ?1 ORDER BY id",
+        )?;
+        let rows = stmt.query_map(params![job_id], |r| {
+            Ok(serde_json::json!({
+                "stream": r.get::<_, String>(0)?,
+                "line": r.get::<_, String>(1)?,
+                "at": r.get::<_, String>(2)?,
+            }))
+        })?;
+        rows.collect()
+    }
+
+    pub fn insert_notification(
+        &self,
+        kind: &str,
+        dedupe_key: Option<&str>,
+        payload: &str,
+    ) -> rusqlite::Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let changed = conn.execute(
+            "INSERT OR IGNORE INTO notifications (kind, dedupe_key, payload, created_at) VALUES (?1, ?2, ?3, ?4)",
+            params![kind, dedupe_key, payload, now_rfc3339()],
+        )?;
+        Ok(changed > 0)
+    }
+}

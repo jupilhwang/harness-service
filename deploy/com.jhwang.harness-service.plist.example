@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.jhwang.harness-service</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Users/jhwang/works/harness-service/target/release/harness-service</string>
+    <string>serve</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>HOME</key>
+    <string>/Users/jhwang</string>
+    <key>PATH</key>
+    <string>/Users/jhwang/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+    <key>HARNESS_BIND</key>
+    <string>127.0.0.1:7788</string>
+    <!-- Fill secrets via a separate env file or launchd secret store, not in source. -->
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>/Users/jhwang/.cache/harness-service/stdout.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/jhwang/.cache/harness-service/stderr.log</string>
+</dict>
+</plist>
