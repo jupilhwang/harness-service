@@ -23,6 +23,17 @@ pub fn spawn_scheduler(state: Arc<AppState>) {
                 tracing::warn!("[scheduler] improve failed: {err}");
             }
             engine::notify_due_reviews(&state).await;
+            let verified = engine::auto_verify_due(&state).await;
+            if verified.checked > 0 || !verified.errors.is_empty() {
+                tracing::info!(
+                    "[scheduler] auto-verify checked={} confirmed={} refuted={} skipped={} errors={:?}",
+                    verified.checked,
+                    verified.confirmed.len(),
+                    verified.refuted.len(),
+                    verified.skipped,
+                    verified.errors
+                );
+            }
             consolidate(&state).await;
             sync_claude_skills(&state).await;
         }

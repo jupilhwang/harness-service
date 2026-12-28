@@ -199,6 +199,23 @@ function render(d) {
     ])}
   `));
 
+  // Semantic Spine
+  const ss = d.semantic_spine || {};
+  const onto = ss.ontology || {}, kg = ss.knowledge_graph || {}, cg = ss.context_graph || {};
+  const pg = ss.procedural_graph || {}, ai = ss.ai_agent || {}, tl = ss.trace_learn || {};
+  const spineRows = [
+    ["Ontology", `${val(onto.entity_kinds, 0)} kinds · ${val(onto.relations, 0)} relations`],
+    ["Knowledge Graph", `${val(kg.evidence_total, 0)} evidence · ${val(kg.entity_count, 0)} entities`],
+    ["Context Graph", `${val(cg.events, 0)} events · ${val(cg.error_patterns, 0)} error patterns · ${val(cg.task_traces, 0)} traces`],
+    ["Procedural Graph", `${val(pg.promotions_total, 0)} promotions · ${val(pg.pending_reviews, 0)} pending reviews`],
+    ["AI Agent", `${val(ai.active_jobs, 0)} active jobs · auto improve ${ai.auto_improve ? "on" : "off"}`],
+    ["Trace & Learn", `${val(tl.reviews_total, 0)} reviews · ${val(tl.evidence_total, 0)} evidence · ${val(tl.due_reviews, 0)} due`],
+  ];
+  cards.push(card("Semantic Spine", pill(Number(onto.entity_kinds || 0) > 0, "6 LAYERS", true), `
+    <div class="stat-label" style="margin-bottom:8px">Ontology → Knowledge Graph → Context Graph → Procedural Graph → AI Agent → Trace &amp; Learn</div>
+    ${kv(spineRows)}
+  `, true));
+
   // OpenKB
   const kb = d.openkb || {};
   const emb = kb.embedding || {}, rerank = kb.rerank || {}, qe = kb.query_expansion || {};

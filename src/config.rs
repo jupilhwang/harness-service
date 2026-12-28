@@ -26,6 +26,10 @@ pub struct Config {
     pub min_skills: usize,
     pub auto_improve: bool,
     pub scheduler_interval_secs: u64,
+    pub recall_max_chars: usize,
+    pub recall_max_block_chars: usize,
+    pub recall_max_blocks: usize,
+    pub recall_max_section_blocks: usize,
 }
 
 fn env_nonempty(key: &str) -> Option<String> {
@@ -36,6 +40,58 @@ fn home_dir() -> PathBuf {
     env_nonempty("HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn parse_dotenv(content: &str) -> Vec<(String, String)> {
+    content
+        .lines()
+        .filter_map(|line| {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                return None;
+            }
+            let (key, val) = line.split_once('=')?;
+            let val = val.trim();
+            let val = if (val.starts_with('"') && val.ends_with('"') && val.len() >= 2)
+                || (val.starts_with('\'') && val.ends_with('\'') && val.len() >= 2)
+            {
+                &val[1..val.len() - 1]
+            } else {
+                val
+            };
+            Some((key.trim().to_string(), val.to_string()))
+        })
+        .collect()
+}
+
+fn dotenv_telegram_token(dotenv: &[(String, String)]) -> Option<String> {
+    // .env의 telegram_bot이 봇 사용자명(@ 유무 허용)일 때만 그 파일의 api_token을 BotFather 토큰으로 간주한다.
+    let has_bot_handle = dotenv.iter().any(|(k, v)| {
+        if k != "telegram_bot" {
+            return false;
+        }
+        let handle = v.trim().trim_start_matches('@');
+        let mut chars = handle.chars();
+        chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+            && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+    });
+    if !has_bot_handle {
+        return None;
+    }
+    dotenv
+        .iter()
+        .find(|(k, _)| k == "api_token")
+        .map(|(_, v)| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+fn dotenv_vars() -> Vec<(String, String)> {
+    let path = env_nonempty("HARNESS_DOTENV")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(".env"));
+    std::fs::read_to_string(path)
+        .map(|s| parse_dotenv(&s))
+        .unwrap_or_default()
 }
 
 impl Config {
@@ -57,6 +113,9 @@ impl Config {
         let workspace_roots = env_nonempty("HARNESS_WORKSPACE_ROOTS")
             .map(|v| v.split(':').map(PathBuf::from).collect())
             .unwrap_or_default();
+        let dotenv = dotenv_vars();
+        let telegram_token = env_nonempty("HARNESS_TELEGRAM_TOKEN")
+            .or_else(|| dotenv_telegram_token(&dotenv));
         Self {
             bind: env_nonempty("HARNESS_BIND").unwrap_or_else(|| "127.0.0.1:7788".to_string()),
             state_db,
@@ -71,7 +130,7 @@ impl Config {
             llm_base_url: env_nonempty("HARNESS_LLM_BASE_URL"),
             llm_model: env_nonempty("HARNESS_LLM_MODEL"),
             llm_api_key: env_nonempty("HARNESS_LLM_API_KEY"),
-            telegram_token: env_nonempty("HARNESS_TELEGRAM_TOKEN"),
+            telegram_token,
             telegram_allowlist,
             telegram_chat_id: env_nonempty("HARNESS_TELEGRAM_CHAT_ID")
                 .and_then(|v| v.parse::<i64>().ok()),
@@ -103,6 +162,22 @@ impl Config {
             scheduler_interval_secs: env_nonempty("HARNESS_SCHEDULER_INTERVAL_SECS")
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(3600),
+            recall_max_chars: env_nonempty("HARNESS_RECALL_MAX_CHARS")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(32000)
+                .max(1),
+            recall_max_block_chars: env_nonempty("HARNESS_RECALL_MAX_BLOCK_CHARS")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(2000)
+                .max(1),
+            recall_max_blocks: env_nonempty("HARNESS_RECALL_MAX_BLOCKS")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(24)
+                .max(1),
+            recall_max_section_blocks: env_nonempty("HARNESS_RECALL_MAX_SECTION_BLOCKS")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(8)
+                .max(1),
         }
     }
 
@@ -112,5 +187,31 @@ impl Config {
 
     pub fn skills_dir(&self) -> PathBuf {
         self.agents_dir.join("skills")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_dotenv_handles_quotes_and_comments() {
+        let vars = parse_dotenv(
+            "# comment\ntelegram_bot=\"@OpenCodeJhwangBot\"\napi_token='123:abc'\nEMPTY=\nBAD_LINE\n",
+        );
+        assert!(vars.contains(&("telegram_bot".into(), "@OpenCodeJhwangBot".into())));
+        assert!(vars.contains(&("api_token".into(), "123:abc".into())));
+        assert!(vars.contains(&("EMPTY".into(), String::new())));
+        assert_eq!(vars.len(), 3);
+    }
+
+    #[test]
+    fn dotenv_telegram_token_requires_valid_bot_username() {
+        let bare = parse_dotenv("telegram_bot=OpenCodeJhwangBot\napi_token=123:abc\n");
+        assert_eq!(dotenv_telegram_token(&bare).as_deref(), Some("123:abc"));
+        let no_handle = parse_dotenv("api_token=123:abc\n");
+        assert_eq!(dotenv_telegram_token(&no_handle), None);
+        let numeric = parse_dotenv("telegram_bot=12345\napi_token=123:abc\n");
+        assert_eq!(dotenv_telegram_token(&numeric), None);
     }
 }

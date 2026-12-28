@@ -40,6 +40,10 @@ fn cfg(dir: &std::path::Path) -> Config {
         min_skills: 3,
         auto_improve: false,
         scheduler_interval_secs: 0,
+        recall_max_chars: 32000,
+        recall_max_block_chars: 2000,
+        recall_max_blocks: 24,
+        recall_max_section_blocks: 8,
     }
 }
 
@@ -102,6 +106,11 @@ async fn real_openkb_isolated_promotion_loop() {
     let stored = kb.memory_get(&label).await.unwrap().expect("rule stored in openkb");
     assert_eq!(stored["outcome"], "pending");
     assert!(stored["verify_by"].as_str().is_some());
+    let traversed = kb.traverse(&label, 1, Some("evidenced_by")).await.unwrap();
+    assert_eq!(traversed.len(), 2);
+    assert!(traversed
+        .iter()
+        .all(|l| l["label"].as_str().unwrap().starts_with("ErrorEvent_")));
     let rules = fs::read_to_string(dir.path().join("agents/AGENTS.md")).unwrap();
     assert!(rules.contains(&label));
     assert!(rules.contains("<!-- openkb:auto-rules:start -->"));
@@ -130,6 +139,14 @@ async fn real_openkb_isolated_promotion_loop() {
         .unwrap()
         .expect("draft stored in openkb");
     assert_eq!(draft["outcome"], "pending");
+    let draft_traversed = kb
+        .traverse(&format!("SkillDraft_{slug}"), 1, Some("derived_from"))
+        .await
+        .unwrap();
+    assert_eq!(draft_traversed.len(), 3);
+    assert!(draft_traversed
+        .iter()
+        .all(|l| l["label"].as_str().unwrap().starts_with("ReasoningTrace_")));
     assert!(dir
         .path()
         .join("agents/skills")
@@ -140,6 +157,9 @@ async fn real_openkb_isolated_promotion_loop() {
     // evidence blocks exist in openkb
     let recall = kb.recall("before_task", None).await.unwrap();
     assert!(recall.is_object());
+    let context = engine::recall(&state, "before_task", None).await.unwrap();
+    assert!(context["links"].as_array().unwrap().iter().any(|l| l["from"] == label));
+    assert!(context["packet"]["truth"]["evidence_records"].as_u64().unwrap() >= 4);
     let db_size = fs::metadata(cache.join("memory.sqlite"))
         .map(|m| m.len())
         .unwrap_or(0);

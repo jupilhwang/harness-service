@@ -4,7 +4,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::Value;
-use tokio::process::Command;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{ChildStdin, ChildStdout, Command};
+use tokio::sync::mpsc;
 
 use crate::config::Config;
 use crate::db::Job;
@@ -13,6 +15,7 @@ use crate::db::Job;
 pub struct ExecContext {
     pub job: Job,
     pub timeout: Duration,
+    pub progress: Option<mpsc::UnboundedSender<String>>,
 }
 
 #[derive(Clone, Debug)]
@@ -21,6 +24,7 @@ pub struct ExecOutcome {
     pub output: String,
     pub exit_code: Option<i32>,
     pub error: Option<String>,
+    pub session_id: Option<String>,
 }
 
 impl ExecOutcome {
@@ -31,6 +35,7 @@ impl ExecOutcome {
             output: String::new(),
             exit_code: None,
             error: Some(msg),
+            session_id: None,
         }
     }
 }
@@ -104,6 +109,7 @@ async fn run_process(
                     status: "succeeded".into(),
                     output: combined,
                     exit_code: code,
+                    session_id: None,
                     error: None,
                 }
             } else {
@@ -111,6 +117,7 @@ async fn run_process(
                     status: "failed".into(),
                     output: combined,
                     exit_code: code,
+                    session_id: None,
                     error: Some(format!("process exited with {:?}", out.status.code())),
                 }
             }
@@ -120,6 +127,7 @@ async fn run_process(
             status: "timeout".into(),
             output: String::new(),
             exit_code: None,
+            session_id: None,
             error: Some(format!("execution timed out after {}s", timeout.as_secs())),
         },
     }
@@ -158,6 +166,7 @@ impl Executor for LlmExecutor {
                 status: "timeout".into(),
                 output: String::new(),
                 exit_code: None,
+                session_id: None,
                 error: Some(format!(
                     "LLM request timed out after {}s",
                     ctx.timeout.as_secs()
@@ -184,12 +193,14 @@ impl Executor for LlmExecutor {
                         status: "succeeded".into(),
                         output: truncate_out(&text),
                         exit_code: Some(0),
+                        session_id: None,
                         error: None,
                     },
                     None => ExecOutcome {
                         status: "succeeded".into(),
                         output: truncate_out(&body),
                         exit_code: Some(0),
+                        session_id: None,
                         error: None,
                     },
                 }
@@ -200,6 +211,55 @@ impl Executor for LlmExecutor {
 
 pub struct OpencodeExecutor {
     pub config: Config,
+}
+
+pub const DEFAULT_TELEGRAM_MODEL: &str = "opencode-go/deepseek-v4.1-flash";
+
+/// OpenCode ACP 스트림 끝에 붙는 하네스 리마인더/메시지 ID 꼬리표를 사용자 응답에서 제거한다.
+fn clean_agent_text(raw: &str) -> String {
+    const OPEN: &str = "<dcp-system-reminder";
+    const CLOSE: &str = "</dcp-system-reminder>";
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(start) = rest.find(OPEN) {
+        out.push_str(&rest[..start]);
+        match rest[start..].find(CLOSE) {
+            Some(end_rel) => rest = &rest[start + end_rel + CLOSE.len()..],
+            None => return trim_message_id_tag(&out),
+        }
+    }
+    out.push_str(rest);
+    trim_message_id_tag(&out)
+}
+
+fn trim_message_id_tag(s: &str) -> String {
+    let t = s.trim_end();
+    if let Some(body) = t.strip_suffix('@') {
+        if let Some(at) = body.rfind('@') {
+            let inner = &body[at + 1..];
+            if !inner.is_empty() && inner.chars().all(|c| c.is_ascii_digit()) {
+                let before = &body[..at];
+                if before.is_empty() || before.ends_with(char::is_whitespace) {
+                    return before.trim_end().to_string();
+                }
+            }
+        }
+    }
+    t.to_string()
+}
+
+#[cfg(test)]
+mod clean_text_tests {
+    use super::clean_agent_text;
+
+    #[test]
+    fn strips_dcp_reminder_and_message_id_suffix() {
+        let raw = "1 수신 확인했습니다.\n\n<dcp-system-reminder>\nEvaluate...\n</dcp-system-reminder>\n\n@39@";
+        assert_eq!(clean_agent_text(raw), "1 수신 확인했습니다.");
+        assert_eq!(clean_agent_text("중간 <dcp-system-reminder>x</dcp-system-reminder> 끝"), "중간  끝");
+        assert_eq!(clean_agent_text("답변\n\n<dcp-system-reminder>unclosed"), "답변");
+        assert_eq!(clean_agent_text("hello @someone@x"), "hello @someone@x");
+    }
 }
 
 #[async_trait]
@@ -218,8 +278,320 @@ impl Executor for OpencodeExecutor {
             }
             Err(err) => return ExecOutcome::failed(err),
         };
+        if ctx
+            .job
+            .options
+            .get("acp")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            return run_acp(&self.config, &cwd, &ctx).await;
+        }
         let args = vec!["run".to_string(), ctx.job.prompt.clone()];
         run_process(&self.config.opencode_bin, &args, Some(&cwd), ctx.timeout).await
+    }
+}
+
+struct AcpRunner {
+    stdin: ChildStdin,
+    lines: tokio::io::Lines<BufReader<ChildStdout>>,
+    stderr_buf: std::sync::Arc<std::sync::Mutex<String>>,
+    progress: Option<mpsc::UnboundedSender<String>>,
+    text: String,
+    next_id: u64,
+}
+
+impl AcpRunner {
+    async fn send(&mut self, v: &Value) -> Result<(), String> {
+        let mut line = v.to_string();
+        line.push('\n');
+        self.stdin
+            .write_all(line.as_bytes())
+            .await
+            .map_err(|e| format!("acp stdin write failed: {e}"))?;
+        self.stdin
+            .flush()
+            .await
+            .map_err(|e| format!("acp stdin flush failed: {e}"))
+    }
+
+    fn stderr_tail(&self) -> String {
+        self.stderr_buf
+            .lock()
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default()
+    }
+
+    async fn handle_inbound(&mut self, msg: &Value) -> Result<(), String> {
+        let method = msg.get("method").and_then(Value::as_str);
+        if method == Some("session/update") {
+            let update = msg.pointer("/params/update").cloned().unwrap_or(Value::Null);
+            if update.get("sessionUpdate").and_then(Value::as_str) == Some("agent_message_chunk") {
+                if let Some(chunk) = update.pointer("/content/text").and_then(Value::as_str) {
+                    if !chunk.is_empty() {
+                        if self.text.chars().count() < 100_000 {
+                            self.text.push_str(chunk);
+                        }
+                        if let Some(tx) = &self.progress {
+                            let cleaned = clean_agent_text(&self.text);
+                            if !cleaned.trim().is_empty() {
+                                let _ = tx.send(cleaned);
+                            }
+                        }
+                    }
+                }
+            }
+            return Ok(());
+        }
+        if method.is_some() {
+            if let Some(id) = msg.get("id") {
+                let result = if method == Some("session/request_permission") {
+                    let opts = msg
+                        .pointer("/params/options")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    let chosen = opts
+                        .iter()
+                        .find(|o| {
+                            o.get("kind").and_then(Value::as_str) == Some("allow_once")
+                                || o.get("optionId").and_then(Value::as_str) == Some("allow_once")
+                        })
+                        .or_else(|| {
+                            opts.iter().find(|o| {
+                                o.get("kind")
+                                    .and_then(Value::as_str)
+                                    .map(|k| k.starts_with("allow"))
+                                    .unwrap_or(false)
+                            })
+                        })
+                        .or_else(|| opts.first());
+                    match chosen.and_then(|o| o.get("optionId")) {
+                        Some(opt_id) => serde_json::json!({
+                            "outcome": { "outcome": "selected", "optionId": opt_id }
+                        }),
+                        None => serde_json::json!({ "outcome": { "outcome": "cancelled" } }),
+                    }
+                } else {
+                    self.send(&serde_json::json!({
+                        "jsonrpc": "2.0", "id": id,
+                        "error": { "code": -32601, "message": "unsupported client method" }
+                    }))
+                    .await?;
+                    return Ok(());
+                };
+                self.send(&serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": result }))
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        self.next_id += 1;
+        let id = self.next_id;
+        self.send(&serde_json::json!({
+            "jsonrpc": "2.0", "id": id, "method": method, "params": params
+        }))
+        .await?;
+        loop {
+            let line = self
+                .lines
+                .next_line()
+                .await
+                .map_err(|e| format!("acp stdout read failed: {e}"))?;
+            let Some(line) = line else {
+                return Err(format!(
+                    "opencode acp exited unexpectedly during {method}: {}",
+                    self.stderr_tail()
+                ));
+            };
+            if line.trim().is_empty() {
+                continue;
+            }
+            let Ok(msg) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            if msg.get("method").is_none() && msg.get("id").and_then(Value::as_u64) == Some(id) {
+                if let Some(err) = msg.get("error") {
+                    return Err(format!("acp {method} error: {err}"));
+                }
+                return Ok(msg.get("result").cloned().unwrap_or(Value::Null));
+            }
+            self.handle_inbound(&msg).await?;
+        }
+    }
+}
+
+async fn run_acp(config: &Config, cwd: &Path, ctx: &ExecContext) -> ExecOutcome {
+    use tokio::io::AsyncReadExt;
+
+    let mut cmd = Command::new(&config.opencode_bin);
+    cmd.arg("acp")
+        .current_dir(cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => return ExecOutcome::failed(format!("failed to spawn {} acp: {e}", config.opencode_bin)),
+    };
+    let Some(stdin) = child.stdin.take() else {
+        return ExecOutcome::failed("failed to open acp stdin");
+    };
+    let Some(stdout) = child.stdout.take() else {
+        return ExecOutcome::failed("failed to open acp stdout");
+    };
+    let stderr_buf = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    if let Some(mut stderr) = child.stderr.take() {
+        let buf = stderr_buf.clone();
+        tokio::spawn(async move {
+            let mut tmp = [0u8; 2048];
+            loop {
+                match stderr.read(&mut tmp).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if let Ok(mut g) = buf.lock() {
+                            g.push_str(&String::from_utf8_lossy(&tmp[..n]));
+                            if g.len() > 4000 {
+                                let cut = g.len() - 4000;
+                                g.drain(..cut);
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    let model = ctx
+        .job
+        .options
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .or_else(|| {
+            std::env::var("HARNESS_TELEGRAM_MODEL")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        })
+        .unwrap_or_else(|| DEFAULT_TELEGRAM_MODEL.to_string());
+    let prior_session = ctx
+        .job
+        .options
+        .get("session_id")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let prompt = ctx.job.prompt.clone();
+    let cwd_str = cwd.to_string_lossy().to_string();
+
+    let mut client = AcpRunner {
+        stdin,
+        lines: BufReader::new(stdout).lines(),
+        stderr_buf,
+        progress: ctx.progress.clone(),
+        text: String::new(),
+        next_id: 0,
+    };
+
+    let work = async {
+        client
+            .call(
+                "initialize",
+                serde_json::json!({
+                    "protocolVersion": 1,
+                    "clientCapabilities": { "fs": { "readTextFile": false, "writeTextFile": false } }
+                }),
+            )
+            .await?;
+        let mut resumed = false;
+        let mut session_id = prior_session.clone().unwrap_or_default();
+        if let Some(prior) = &prior_session {
+            if client
+                .call(
+                    "session/resume",
+                    serde_json::json!({
+                        "sessionId": prior, "cwd": cwd_str, "mcpServers": []
+                    }),
+                )
+                .await
+                .is_ok()
+            {
+                resumed = true;
+            }
+        }
+        if !resumed {
+            let res = client
+                .call(
+                    "session/new",
+                    serde_json::json!({ "cwd": cwd_str, "mcpServers": [] }),
+                )
+                .await?;
+            session_id = res
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .ok_or_else(|| "session/new missing sessionId".to_string())?;
+        }
+        client
+            .call(
+                "session/set_config_option",
+                serde_json::json!({
+                    "sessionId": session_id, "configId": "model", "value": model
+                }),
+            )
+            .await?;
+        let prompt_res = client
+            .call(
+                "session/prompt",
+                serde_json::json!({
+                    "sessionId": session_id,
+                    "prompt": [{ "type": "text", "text": prompt }]
+                }),
+            )
+            .await?;
+        let stop = prompt_res
+            .get("stopReason")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown")
+            .to_string();
+        Ok::<(String, String), String>((session_id, stop))
+    };
+
+    let result = tokio::time::timeout(ctx.timeout, work).await;
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+    let output = truncate_out(&clean_agent_text(&client.text));
+    match result {
+        Ok(Ok((sid, stop))) if stop == "end_turn" || stop == "max_tokens" => ExecOutcome {
+            status: "succeeded".into(),
+            output,
+            exit_code: Some(0),
+            error: None,
+            session_id: Some(sid),
+        },
+        Ok(Ok((_, stop))) => ExecOutcome {
+            status: "failed".into(),
+            output,
+            exit_code: None,
+            error: Some(format!("opencode acp stopped with {stop}")),
+            session_id: prior_session,
+        },
+        Ok(Err(err)) => ExecOutcome {
+            status: "failed".into(),
+            output,
+            exit_code: None,
+            error: Some(err),
+            session_id: prior_session,
+        },
+        Err(_) => ExecOutcome {
+            status: "timeout".into(),
+            output,
+            exit_code: None,
+            error: Some(format!("execution timed out after {}s", ctx.timeout.as_secs())),
+            session_id: prior_session,
+        },
     }
 }
 

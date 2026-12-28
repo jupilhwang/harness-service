@@ -10,11 +10,117 @@ use tokio::task::AbortHandle;
 
 use crate::config::Config;
 use crate::db::{now_rfc3339, Db, Job};
+use crate::engine;
 use crate::executors::{
     compute_requires_approval, validate_workspace, ClaudeExecutor, ComputeUseExecutor, ExecContext,
     ExecOutcome, Executor, LlmExecutor, OpencodeExecutor,
 };
-use crate::notify::{notify_job_terminal, TelegramClient};
+use crate::notify::{notify_job_terminal, parse_tg_requester, TelegramClient};
+
+static CHAT_LOCKS: std::sync::OnceLock<std::sync::Mutex<HashMap<i64, Arc<tokio::sync::Mutex<()>>>>> =
+    std::sync::OnceLock::new();
+
+fn chat_lock(chat_id: i64) -> Arc<tokio::sync::Mutex<()>> {
+    let map = CHAT_LOCKS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap();
+    guard
+        .entry(chat_id)
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
+}
+
+fn tail_chars(s: &str, max: usize) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    let start = chars.len().saturating_sub(max);
+    let mut out = String::new();
+    if start > 0 {
+        out.push('…');
+    }
+    out.extend(&chars[start..]);
+    out
+}
+
+fn spawn_telegram_streamer(
+    db: Db,
+    tg: Arc<TelegramClient>,
+    chat_id: i64,
+    job_id: String,
+    mut rx: tokio::sync::mpsc::UnboundedReceiver<String>,
+) -> tokio::task::JoinHandle<bool> {
+    tokio::spawn(async move {
+        let mut text = String::new();
+        let mut msg_id: Option<i64> = None;
+        let mut last_flush = tokio::time::Instant::now() - Duration::from_secs(5);
+        let mut last_logged_len = 0usize;
+        let mut dirty = false;
+
+        loop {
+            tokio::select! {
+                ev = rx.recv() => {
+                    match ev {
+                        Some(snapshot) => {
+                            if snapshot.len() <= 200_000 {
+                                text = snapshot;
+                                dirty = true;
+                            }
+                        }
+                        None => break,
+                    }
+                }
+                _ = tokio::time::sleep(Duration::from_millis(400)) => {}
+            }
+            if dirty && last_flush.elapsed() >= Duration::from_millis(1200) {
+                dirty = false;
+                last_flush = tokio::time::Instant::now();
+                if !text.trim().is_empty() {
+                    let preview = tail_chars(&text, 3600);
+                    let res = match msg_id {
+                        Some(mid) => tg.edit_message(chat_id, mid, &preview).await,
+                        None => tg
+                            .send_message_id(chat_id, &preview)
+                            .await
+                            .map(|id| { msg_id = Some(id); }),
+                    };
+                    if let Err(err) = res {
+                        tracing::warn!("[telegram-stream] live update failed: {err}");
+                    }
+                    if text.len() >= last_logged_len + 2000 {
+                        last_logged_len = text.len();
+                        let _ = db.add_job_log(&job_id, "live", &preview);
+                    }
+                }
+            }
+        }
+
+        if text.trim().is_empty() {
+            return false;
+        }
+        let chars: Vec<char> = text.chars().collect();
+        let first: String = chars.iter().take(3800).collect();
+        let mut ok = true;
+        let res = match msg_id {
+            Some(mid) => tg.edit_message(chat_id, mid, &first).await,
+            None => tg.send_message_id(chat_id, &first).await.map(|_| ()),
+        };
+        if let Err(err) = res {
+            tracing::warn!("[telegram-stream] final edit failed: {err}");
+            if tg.send_message(chat_id, &first).await.is_ok() {
+                ok = true;
+            } else {
+                ok = false;
+            }
+        }
+        if chars.len() > 3800 {
+            let rest: String = chars[3800..].iter().collect();
+            if let Err(err) = tg.send_message(chat_id, &rest).await {
+                tracing::warn!("[telegram-stream] overflow send failed: {err}");
+                ok = false;
+            }
+        }
+        ok
+    })
+}
+use crate::openkb::OpenKb;
 
 static JOB_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -45,13 +151,19 @@ pub struct Gateway {
     config: Config,
     db: Db,
     telegram: Option<Arc<TelegramClient>>,
+    openkb: Arc<dyn OpenKb>,
     executors: HashMap<String, Arc<dyn Executor>>,
     sem: Arc<Semaphore>,
     running: Arc<Mutex<HashMap<String, AbortHandle>>>,
 }
 
 impl Gateway {
-    pub fn new(config: Config, db: Db, telegram: Option<Arc<TelegramClient>>) -> Self {
+    pub fn new(
+        config: Config,
+        db: Db,
+        telegram: Option<Arc<TelegramClient>>,
+        openkb: Arc<dyn OpenKb>,
+    ) -> Self {
         let mut executors: HashMap<String, Arc<dyn Executor>> = HashMap::new();
         executors.insert(
             "llm".into(),
@@ -82,6 +194,7 @@ impl Gateway {
             config,
             db,
             telegram,
+            openkb,
             executors,
             sem,
             running: Arc::new(Mutex::new(HashMap::new())),
@@ -202,6 +315,7 @@ impl Gateway {
         let db = self.db.clone();
         let config = self.config.clone();
         let telegram = self.telegram.clone();
+        let openkb = self.openkb.clone();
         let executors = self
             .executors
             .iter()
@@ -211,7 +325,17 @@ impl Gateway {
         let running = self.running.clone();
         let handle_key = job_id.clone();
         let handle = tokio::spawn(async move {
-            run_job(db, config, telegram, executors, sem, running.clone(), job_id).await;
+            run_job(
+                db,
+                config,
+                telegram,
+                openkb,
+                executors,
+                sem,
+                running.clone(),
+                job_id,
+            )
+            .await;
         });
         let abort = handle.abort_handle();
         self.running.lock().unwrap().insert(handle_key, abort);
@@ -257,6 +381,31 @@ impl Gateway {
         self.get_job(id)
     }
 
+    /// 이전 프로세스 종료로 running/queued에 남은 Telegram 작업을 다시 실행한다.
+    pub fn recover_unfinished_telegram_jobs(&self) -> usize {
+        let Ok(mut jobs) = self.db.list_jobs(500) else {
+            return 0;
+        };
+        jobs.reverse(); // list_jobs는 최신순이므로 생성 순서대로 스폰
+        let mut recovered = 0;
+        for job in jobs {
+            let is_tg = job
+                .requester
+                .as_deref()
+                .map(|r| r.starts_with("tg:"))
+                .unwrap_or(false);
+            if !is_tg || (job.status != "queued" && job.status != "running") {
+                continue;
+            }
+            if job.status == "running" && self.db.set_job_status(&job.id, "queued").is_err() {
+                continue;
+            }
+            self.spawn_job(job.id);
+            recovered += 1;
+        }
+        recovered
+    }
+
     pub fn approve_job(&self, id: &str, approve: bool) -> GwResult<Job> {
         let job = self.get_job(id)?;
         if job.status != "waiting_approval" {
@@ -283,6 +432,7 @@ async fn run_job(
     db: Db,
     config: Config,
     telegram: Option<Arc<TelegramClient>>,
+    openkb: Arc<dyn OpenKb>,
     executors: HashMap<String, Arc<dyn Executor>>,
     sem: Arc<Semaphore>,
     running: Arc<Mutex<HashMap<String, AbortHandle>>>,
@@ -303,19 +453,119 @@ async fn run_job(
         cleanup(&running);
         return;
     }
+    // 같은 Telegram chat에서 동시에 같은 OpenCode 세션을 재개하지 않도록 직렬화한다.
+    let tg_chat_id = parse_tg_requester(job.requester.as_deref());
+    let _chat_guard = match tg_chat_id {
+        Some(cid) => Some(chat_lock(cid).lock_owned().await),
+        None => None,
+    };
+    if let Ok(Some(current)) = db.get_job(&job_id) {
+        if current.status != "queued" {
+            cleanup(&running);
+            return;
+        }
+    }
     let _ = db.mark_job_running(&job_id);
+    let project = job
+        .workspace
+        .as_deref()
+        .map(|w| w.trim().trim_end_matches('/'))
+        .and_then(|w| std::path::Path::new(w).file_name())
+        .and_then(|n| n.to_str())
+        .map(str::to_string);
+    match engine::recall_with_context(
+        &db,
+        &config,
+        &openkb,
+        "before_task",
+        project.as_deref(),
+    )
+    .await
+    {
+        Ok(value) => {
+            let summary = value
+                .pointer("/packet/truth")
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "{}".to_string());
+            let _ = db.add_job_log(
+                &job_id,
+                "context",
+                &format!("before_task recall: {summary}"),
+            );
+        }
+        Err(err) => {
+            let _ = db.add_job_log(
+                &job_id,
+                "context",
+                &format!("before_task recall unavailable: {err}"),
+            );
+        }
+    }
     let timeout = Duration::from_secs(config.job_timeout_secs.max(1));
+    let stream_enabled = job.executor == "opencode"
+        && job.options.get("stream").and_then(Value::as_bool).unwrap_or(false)
+        && tg_chat_id.is_some()
+        && telegram.is_some();
+    let (progress_tx, streamer_handle) = if stream_enabled {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let handle = spawn_telegram_streamer(
+            db.clone(),
+            telegram.as_ref().unwrap().clone(),
+            tg_chat_id.unwrap(),
+            job_id.clone(),
+            rx,
+        );
+        (Some(tx), Some(handle))
+    } else {
+        (None, None)
+    };
+
+    let mut exec_job = job.clone();
+    let mut session_generation = 0i64;
+    if exec_job.executor == "opencode"
+        && exec_job.options.get("acp").and_then(Value::as_bool).unwrap_or(false)
+    {
+        if exec_job
+            .options
+            .get("session_id")
+            .and_then(Value::as_str)
+            .is_none()
+        {
+            if let Some((chat_id, ws)) = tg_chat_id.zip(exec_job.workspace.as_deref()) {
+                if let Ok((sid_opt, generation)) = db.get_telegram_session_state(chat_id, ws) {
+                    session_generation = generation;
+                    if let Some(sid) = sid_opt {
+                        if let Some(map) = exec_job.options.as_object_mut() {
+                            map.insert("session_id".into(), Value::String(sid));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     let outcome = match executors.get(&job.executor) {
         Some(executor) => {
             executor
                 .run(ExecContext {
-                    job: job.clone(),
+                    job: exec_job,
                     timeout,
+                    progress: progress_tx,
                 })
                 .await
         }
         None => ExecOutcome::failed(format!("executor '{}' is not registered", job.executor)),
     };
+    if let (Some(chat_id), Some(sid)) = (tg_chat_id, outcome.session_id.as_deref()) {
+        if !sid.is_empty() {
+            let _ = db.set_telegram_session(
+                chat_id,
+                job.workspace.as_deref().unwrap_or(""),
+                sid,
+                session_generation,
+            );
+        }
+    }
     if let Some(output) = Some(outcome.output.as_str()).filter(|o| !o.trim().is_empty()) {
         for line in output.lines().take(400) {
             let _ = db.add_job_log(&job_id, "output", line);
@@ -328,6 +578,10 @@ async fn run_job(
             return;
         }
     }
+    let delivered = match streamer_handle {
+        Some(handle) => handle.await.unwrap_or(false),
+        None => false,
+    };
     let result = if outcome.output.trim().is_empty() {
         None
     } else {
@@ -341,7 +595,14 @@ async fn run_job(
         outcome.exit_code,
     );
     if let Ok(Some(finished)) = db.get_job(&job_id) {
-        notify_job_terminal(&db, telegram.as_ref(), &finished).await;
+        engine::record_execution(&db, openkb.as_ref(), &finished).await;
+        notify_job_terminal(
+            &db,
+            telegram.as_ref(),
+            &finished,
+            delivered && outcome.status == "succeeded",
+        )
+        .await;
     }
     cleanup(&running);
 }

@@ -6,6 +6,7 @@ use crate::db::{now_rfc3339, Db, Job};
 
 pub struct TelegramClient {
     token: String,
+    base_url: String,
     http: reqwest::Client,
 }
 
@@ -13,30 +14,81 @@ impl TelegramClient {
     pub fn new(token: String) -> Self {
         Self {
             token,
+            base_url: std::env::var("HARNESS_TELEGRAM_API_BASE")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "https://api.telegram.org".to_string()),
             http: reqwest::Client::new(),
         }
     }
 
     fn url(&self, method: &str) -> String {
-        format!("https://api.telegram.org/bot{}/{}", self.token, method)
+        format!("{}/bot{}/{}", self.base_url.trim_end_matches('/'), self.token, method)
+    }
+
+    async fn post_json(&self, method: &str, payload: Value) -> Result<Value, String> {
+        let resp = self
+            .http
+            .post(self.url(method))
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|e| format!("telegram {method} failed: {e}"))?;
+        let status = resp.status();
+        let body: Value = resp.json().await.unwrap_or(Value::Null);
+        if !status.is_success() || body.get("ok").and_then(Value::as_bool) == Some(false) {
+            return Err(format!(
+                "telegram API error: {status} {}",
+                truncate(&body.to_string(), 200)
+            ));
+        }
+        Ok(body)
     }
 
     pub async fn send_message(&self, chat_id: i64, text: &str) -> Result<(), String> {
         for chunk in split_chunks(text, 4000) {
-            let resp = self
-                .http
-                .post(self.url("sendMessage"))
-                .json(&serde_json::json!({ "chat_id": chat_id, "text": chunk }))
-                .send()
-                .await
-                .map_err(|e| format!("telegram send failed: {e}"))?;
-            let status = resp.status();
-            let body: Value = resp.json().await.unwrap_or(Value::Null);
-            if !status.is_success() || body.get("ok").and_then(Value::as_bool) == Some(false) {
-                return Err(format!("telegram API error: {status} {}", truncate(&body.to_string(), 200)));
-            }
+            self.post_json(
+                "sendMessage",
+                serde_json::json!({ "chat_id": chat_id, "text": chunk }),
+            )
+            .await?;
         }
         Ok(())
+    }
+
+    pub async fn send_message_id(&self, chat_id: i64, text: &str) -> Result<i64, String> {
+        let body = self
+            .post_json(
+                "sendMessage",
+                serde_json::json!({ "chat_id": chat_id, "text": text }),
+            )
+            .await?;
+        body.pointer("/result/message_id")
+            .and_then(Value::as_i64)
+            .ok_or_else(|| "telegram sendMessage missing message_id".to_string())
+    }
+
+    pub async fn edit_message(
+        &self,
+        chat_id: i64,
+        message_id: i64,
+        text: &str,
+    ) -> Result<(), String> {
+        match self
+            .post_json(
+                "editMessageText",
+                serde_json::json!({
+                    "chat_id": chat_id,
+                    "message_id": message_id,
+                    "text": text,
+                }),
+            )
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(e) if e.contains("message is not modified") => Ok(()),
+            Err(e) => Err(e),
+        }
     }
 
     pub async fn get_updates(&self, offset: i64, timeout_secs: u64) -> Result<Vec<Value>, String> {
@@ -99,6 +151,7 @@ pub async fn notify_job_terminal(
     db: &Db,
     telegram: Option<&Arc<TelegramClient>>,
     job: &Job,
+    skip_telegram_send: bool,
 ) {
     let text = format!(
         "Job {} [{}] {} \n{}",
@@ -124,9 +177,11 @@ pub async fn notify_job_terminal(
     if !inserted {
         return;
     }
-    if let (Some(tg), Some(chat_id)) = (telegram, parse_tg_requester(job.requester.as_deref())) {
-        if let Err(err) = tg.send_message(chat_id, &text).await {
-            tracing::warn!("[notify] {err}");
+    if !skip_telegram_send {
+        if let (Some(tg), Some(chat_id)) = (telegram, parse_tg_requester(job.requester.as_deref())) {
+            if let Err(err) = tg.send_message(chat_id, &text).await {
+                tracing::warn!("[notify] {err}");
+            }
         }
     }
 }

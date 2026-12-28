@@ -1,15 +1,18 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::artifact;
-use crate::db::{date_plus_days, now_rfc3339, Counter, Job, Review};
+use crate::config::Config;
+use crate::db::{date_plus_days, now_rfc3339, Counter, Db, Job, Review};
 use crate::normalize::{
     build_correction_fingerprint, build_error_fingerprint, hash16, normalize_task_signature,
     one_line, safe_token, sanitize_fingerprint,
 };
-use crate::openkb::NewBlock;
+use crate::ontology;
+use crate::openkb::{bounded_content, NewBlock, OpenKb, RelatedLink};
 use crate::state::AppState;
 
 #[derive(Deserialize, Serialize, Debug, Clone)]
@@ -111,12 +114,30 @@ fn clamp_event(ev: &mut EventInput) {
     }
 }
 
-fn event_project(ev: &EventInput) -> Option<String> {
-    let ws = ev.workspace.as_deref()?.trim().trim_end_matches('/');
+fn project_from_workspace(workspace: Option<&str>) -> Option<String> {
+    let ws = workspace?.trim().trim_end_matches('/');
     std::path::Path::new(ws)
         .file_name()
         .and_then(|n| n.to_str())
         .map(str::to_string)
+}
+
+fn event_project(ev: &EventInput) -> Option<String> {
+    project_from_workspace(ev.workspace.as_deref())
+}
+
+fn evidence_links(db: &Db, kind: &str, key: &str, relation: &str) -> Vec<RelatedLink> {
+    if !ontology::valid_relation(relation) {
+        return vec![];
+    }
+    db.evidence_labels(kind, key, 5)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|label| RelatedLink {
+            label,
+            relation: relation.to_string(),
+        })
+        .collect()
 }
 
 fn filter_recall_for_project(mut value: Value, project: &str) -> Value {
@@ -310,7 +331,7 @@ async fn process_event(state: &AppState, ev: &EventInput) -> Result<(), String> 
                 safe_token(&ev.event_id, 24)
             );
             let block = NewBlock {
-                label,
+                label: label.clone(),
                 content,
                 description: Some(format!(
                     "Reasoning trace for session {}",
@@ -324,8 +345,13 @@ async fn process_event(state: &AppState, ev: &EventInput) -> Result<(), String> 
                 verify_by: None,
                 outcome: None,
                 project: event_project(ev),
+                related_to: vec![],
             };
             state.openkb.memory_set(&block).await?;
+            state
+                .db
+                .add_evidence("task_trace", &session.task_signature, &label)
+                .map_err(|e| format!("db evidence error: {e}"))?;
             state
                 .db
                 .bump_trace_counter(
@@ -342,9 +368,11 @@ async fn process_event(state: &AppState, ev: &EventInput) -> Result<(), String> 
     }
 }
 
-async fn capture_error(
-    state: &AppState,
-    ev: &EventInput,
+async fn capture_failure(
+    db: &Db,
+    openkb: &dyn OpenKb,
+    event_id: &str,
+    project: Option<String>,
     tool: &str,
     target: &str,
     error: &str,
@@ -354,7 +382,7 @@ async fn capture_error(
         .filter(|v| !v.trim().is_empty())
         .map(|v| sanitize_fingerprint(&v))
         .unwrap_or_else(|| build_error_fingerprint(tool, target, error));
-    let label = format!("ErrorEvent_{}_{}", fp, safe_token(&ev.event_id, 24));
+    let label = format!("ErrorEvent_{}_{}", fp, safe_token(event_id, 24));
     let content = serde_json::json!({
         "fingerprint": fp,
         "tool": tool,
@@ -365,7 +393,7 @@ async fn capture_error(
     })
     .to_string();
     let block = NewBlock {
-        label,
+        label: label.clone(),
         content,
         description: Some(format!("Auto-captured failure in {}", one_line(tool, 60))),
         tags: vec!["error-event".into(), "auto-captured".into()],
@@ -375,14 +403,36 @@ async fn capture_error(
         prediction: None,
         verify_by: None,
         outcome: None,
-        project: event_project(ev),
+        project,
+        related_to: vec![],
     };
-    state.openkb.memory_set(&block).await?;
-    state
-        .db
-        .bump_error_counter(&fp, tool, target, error)
+    openkb.memory_set(&block).await?;
+    db.add_evidence("error_fingerprint", &fp, &label)
+        .map_err(|e| format!("db evidence error: {e}"))?;
+    db.bump_error_counter(&fp, tool, target, error)
         .map_err(|e| format!("db counter error: {e}"))?;
     Ok(())
+}
+
+async fn capture_error(
+    state: &AppState,
+    ev: &EventInput,
+    tool: &str,
+    target: &str,
+    error: &str,
+    fingerprint_override: Option<String>,
+) -> Result<(), String> {
+    capture_failure(
+        &state.db,
+        state.openkb.as_ref(),
+        &ev.event_id,
+        event_project(ev),
+        tool,
+        target,
+        error,
+        fingerprint_override,
+    )
+    .await
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -461,12 +511,18 @@ pub async fn run_improve(state: &AppState, apply: bool) -> Result<ImproveReport,
         );
         let content_hash = hash16(&content);
         let existing = state.db.get_promotion(&label).map_err(|e| e.to_string())?;
-        let unchanged = existing
-            .as_ref()
-            .and_then(|p| p.detail.as_deref())
-            .is_some_and(|d| d == content_hash);
+        let prior_baseline = state.db.get_baseline(&label).unwrap_or(None);
+        let unchanged = existing.as_ref().and_then(|p| p.detail.as_deref()).is_some_and(|d| d == content_hash);
+        let existing_outcome = existing.as_ref().and_then(|p| p.outcome.as_deref());
+        let settled_rule = matches!(existing_outcome, Some("confirmed" | "passed" | "refuted"));
         let mut written = false;
-        if apply && !unchanged {
+        if apply && !settled_rule && !unchanged {
+            let related_to = evidence_links(
+                &state.db,
+                "error_fingerprint",
+                &group.key,
+                "evidenced_by",
+            );
             let block = NewBlock {
                 label: label.clone(),
                 content: content.clone(),
@@ -482,6 +538,7 @@ pub async fn run_improve(state: &AppState, apply: bool) -> Result<ImproveReport,
                 verify_by: Some(verify_by.clone()),
                 outcome: Some("pending".into()),
                 project: None,
+                related_to,
             };
             match state.openkb.memory_set(&block).await {
                 Ok(()) => {
@@ -493,6 +550,9 @@ pub async fn run_improve(state: &AppState, apply: bool) -> Result<ImproveReport,
                         Some("pending"),
                         Some(&content_hash),
                     );
+                    let _ = state
+                        .db
+                        .ensure_baseline(&label, group.failures, group.successes);
                     let _ = state.db.create_review(
                         "rule",
                         &label,
@@ -503,11 +563,11 @@ pub async fn run_improve(state: &AppState, apply: bool) -> Result<ImproveReport,
                     written = true;
                 }
                 Err(err) => {
-                    report.errors.push(format!("{label}: {err}"));
+                    report.errors.push(format!("rule {label} openkb write failed: {err}"));
                     continue;
                 }
             }
-        } else if apply && unchanged {
+        } else if apply && matches!(existing_outcome, None | Some("pending")) {
             let _ = state.db.create_review(
                 "rule",
                 &label,
@@ -515,6 +575,19 @@ pub async fn run_improve(state: &AppState, apply: bool) -> Result<ImproveReport,
                 &prediction,
                 &verify_by,
             );
+        }
+        if apply && matches!(existing_outcome, Some("confirmed" | "passed")) {
+            if let Some((baseline_failures, _)) = prior_baseline {
+                if group.failures > baseline_failures {
+                    let _ = state.db.create_review(
+                        "contradiction",
+                        &label,
+                        &format!("Contradiction: rule {label} still fails repeatedly"),
+                        &prediction,
+                        &date_plus_days(7),
+                    );
+                }
+            }
         }
         report.rules.push(RuleCandidate {
             fingerprint: fp,
@@ -571,7 +644,12 @@ pub async fn run_improve(state: &AppState, apply: bool) -> Result<ImproveReport,
         };
         let skills_dir = state.config.skills_dir();
         let path = skills_dir.join(&slug).join("SKILL.md");
-        if existing.is_some() {
+        if let Some(promotion) = existing.as_ref() {
+                if promotion.kind == "skill" && promotion.key != signature {
+                    let _ = state.db.set_promotion_key(&label, &signature);
+                }
+            }
+            if existing.is_some() {
             candidate.path = Some(path.to_string_lossy().to_string());
             report.skills.push(candidate);
             continue;
@@ -601,6 +679,12 @@ pub async fn run_improve(state: &AppState, apply: bool) -> Result<ImproveReport,
                         "Auto-drafted skill '{}' from {} successful trace(s) for task: {}.",
                         slug, group.successes, one_line(&signature, 160)
                     );
+                    let related_to = evidence_links(
+                        &state.db,
+                        "task_trace",
+                        &signature,
+                        "derived_from",
+                    );
                     let block = NewBlock {
                         label: label.clone(),
                         content: block_content.clone(),
@@ -613,17 +697,21 @@ pub async fn run_improve(state: &AppState, apply: bool) -> Result<ImproveReport,
                         verify_by: Some(verify_by.clone()),
                         outcome: Some("pending".into()),
                         project: None,
+                        related_to,
                     };
                     match state.openkb.memory_set(&block).await {
                         Ok(()) => {
                             let _ = state.db.upsert_promotion(
                                 &label,
                                 "skill",
-                                &slug,
+                                &signature,
                                 Some(&verify_by),
                                 Some("pending"),
                                 Some(&hash16(&block_content)),
                             );
+                            let _ = state
+                                .db
+                                .ensure_baseline(&label, group.failures, group.successes);
                             let _ = state.db.create_review(
                                 "skill",
                                 &label,
@@ -665,8 +753,182 @@ pub async fn run_improve(state: &AppState, apply: bool) -> Result<ImproveReport,
     Ok(report)
 }
 
+/// Bound the openkb recall payload before it reaches a model context.
+/// Moves/selects blocks in place (no full-payload clone), trims oversized
+/// content, caps blocks per section and overall (round-robin for fairness),
+/// and enforces a serialized block payload budget.
+fn apply_recall_cap(mut value: Value, config: &Config) -> (Value, Value) {
+    let max_chars = config.recall_max_chars.max(1);
+    let max_block_chars = config.recall_max_block_chars.max(1);
+    let max_blocks = config.recall_max_blocks.max(1);
+    let max_section_blocks = config.recall_max_section_blocks.max(1);
+
+    let mut sections: Vec<(String, Vec<Value>)> = Vec::new();
+    if let Some(Value::Object(result)) = value.get_mut("result") {
+        for (key, section) in result.iter_mut() {
+            if let Value::Array(blocks) = section {
+                sections.push((key.clone(), std::mem::take(blocks)));
+            }
+        }
+    }
+    let flat = sections.is_empty();
+    if flat {
+        if let Some(obj) = value.as_object_mut() {
+            if let Some(Value::Array(blocks)) = obj.get_mut("blocks") {
+                sections.push(("blocks".to_string(), std::mem::take(blocks)));
+            }
+        }
+    }
+
+    let original_blocks: usize = sections.iter().map(|(_, blocks)| blocks.len()).sum();
+    let original_chars: usize = sections
+        .iter()
+        .flat_map(|(_, blocks)| blocks.iter())
+        .filter_map(|block| block.get("content").and_then(Value::as_str))
+        .map(|content| content.chars().count())
+        .sum();
+    let per_section_limit = if flat {
+        max_blocks
+    } else {
+        max_section_blocks.min(max_blocks)
+    };
+    let section_keys: Vec<String> = sections.iter().map(|(key, _)| key.clone()).collect();
+    let mut iterators: Vec<_> = sections.into_iter().map(|(_, blocks)| blocks.into_iter()).collect();
+    let has_sections = !iterators.is_empty();
+
+    let mut selected: Vec<Vec<Value>> = vec![Vec::new(); iterators.len()];
+    let mut served_blocks = 0usize;
+    let mut served_chars = 0usize;
+    let mut served_payload = 0usize;
+    let mut truncated_blocks = 0usize;
+    let mut budget_exhausted = false;
+    'outer: for _ in 0..per_section_limit {
+        let mut had_candidate = false;
+        for (section_index, blocks) in iterators.iter_mut().enumerate() {
+            let Some(mut block) = blocks.next() else {
+                continue;
+            };
+            had_candidate = true;
+            if served_blocks >= max_blocks {
+                break 'outer;
+            }
+            let bounded = block.get("content").and_then(Value::as_str).and_then(|content| {
+                let original = content.chars().count();
+                if original > max_block_chars {
+                    let (truncated, _) = bounded_content(content, max_block_chars);
+                    Some((truncated, original))
+                } else {
+                    None
+                }
+            });
+            let block_truncated = if let Some((content, original)) = bounded {
+                if let Some(obj) = block.as_object_mut() {
+                    obj.insert("content".into(), Value::String(content));
+                    obj.insert("truncated".into(), Value::Bool(true));
+                    obj.insert("original_chars".into(), Value::from(original));
+                }
+                true
+            } else {
+                false
+            };
+            let payload_chars = serde_json::to_string(&block)
+                .map(|serialized| serialized.chars().count())
+                .unwrap_or(0);
+            if served_payload.saturating_add(payload_chars) > max_chars {
+                budget_exhausted = true;
+                break 'outer;
+            }
+            served_payload += payload_chars;
+            served_blocks += 1;
+            if block_truncated {
+                truncated_blocks += 1;
+            }
+            served_chars += block
+                .get("content")
+                .and_then(Value::as_str)
+                .map(|content| content.chars().count())
+                .unwrap_or(0);
+            selected[section_index].push(block);
+        }
+        if !had_candidate {
+            break;
+        }
+    }
+
+    if has_sections {
+        if flat {
+            if let Some(blocks) = selected.into_iter().next() {
+                if let Some(obj) = value.as_object_mut() {
+                    obj.insert("blocks".into(), Value::Array(blocks));
+                }
+            }
+        } else if let Some(Value::Object(result)) = value.get_mut("result") {
+            for (key, blocks) in section_keys.into_iter().zip(selected) {
+                result.insert(key, Value::Array(blocks));
+            }
+        }
+    }
+
+    let omitted_blocks = original_blocks.saturating_sub(served_blocks);
+    let truncation = serde_json::json!({
+        "truncated": truncated_blocks > 0 || omitted_blocks > 0,
+        "max_chars": max_chars,
+        "max_block_chars": max_block_chars,
+        "max_blocks": max_blocks,
+        "max_section_blocks": max_section_blocks,
+        "original_blocks": original_blocks,
+        "served_blocks": served_blocks,
+        "omitted_blocks": omitted_blocks,
+        "truncated_blocks": truncated_blocks,
+        "original_chars": original_chars,
+        "served_chars": served_chars,
+        "payload_chars": served_payload,
+        "budget_exhausted": budget_exhausted,
+    });
+    (value, truncation)
+}
+
+fn collect_recalled_labels(value: &Value, out: &mut BTreeSet<String>) {
+    let mut push_blocks = |arr: &[Value]| {
+        for block in arr {
+            if let Some(label) = block.get("label").and_then(Value::as_str) {
+                out.insert(label.to_string());
+            }
+        }
+    };
+    if let Some(blocks) = value.get("blocks").and_then(Value::as_array) {
+        push_blocks(blocks);
+    }
+    if let Some(sections) = value.get("result").and_then(Value::as_object) {
+        for section in sections.values() {
+            if let Some(blocks) = section.as_array() {
+                push_blocks(blocks);
+            }
+        }
+    }
+}
+
 pub async fn recall(
     state: &AppState,
+    trigger: &str,
+    project: Option<&str>,
+) -> Result<Value, String> {
+    recall_with_context(
+        &state.db,
+        &state.config,
+        &state.openkb,
+        trigger,
+        project,
+    )
+    .await
+}
+
+/// Recall from openkb, enforce project scope, and attach the live harness
+/// execution context plus graph traversal links for the recalled entities.
+pub async fn recall_with_context(
+    db: &Db,
+    config: &Config,
+    openkb: &Arc<dyn OpenKb>,
     trigger: &str,
     project: Option<&str>,
 ) -> Result<Value, String> {
@@ -677,12 +939,389 @@ pub async fn recall(
             TRIGGERS.join("|")
         ));
     }
-    let mut value = state.openkb.recall(trigger, project).await?;
+    let mut value = openkb.recall(trigger, project).await?;
     if let Some(project) = project.map(str::trim).filter(|p| !p.is_empty()) {
         // openkb recall also returns project-less global blocks; scope to the requested project.
         value = filter_recall_for_project(value, project);
     }
+    let (mut value, truncation) = apply_recall_cap(value, config);
+
+    let mut label_set = BTreeSet::new();
+    collect_recalled_labels(&value, &mut label_set);
+    let labels: Vec<String> = label_set.into_iter().collect();
+    let mut tasks = tokio::task::JoinSet::new();
+    for label in labels.iter().take(10).cloned() {
+        let kb = openkb.clone();
+        tasks.spawn(async move {
+            let result = kb.traverse(&label, 1, None).await;
+            (label, result)
+        });
+    }
+    let mut traversed: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+    while let Some(joined) = tasks.join_next().await {
+        match joined {
+            Ok((label, Ok(items))) => {
+                traversed.insert(label, items);
+            }
+            Ok((label, Err(err))) => {
+                tracing::warn!("[recall] traverse failed for {label}: {err}");
+            }
+            Err(err) => tracing::warn!("[recall] traverse task failed: {err}"),
+        }
+    }
+    let mut links: Vec<Value> = Vec::new();
+    for label in labels.iter().take(10) {
+        let Some(items) = traversed.get(label) else {
+            continue;
+        };
+        for item in items.iter().take(10) {
+            links.push(serde_json::json!({
+                "from": label,
+                "label": item.get("label").cloned().unwrap_or(Value::Null),
+                "depth": item.get("depth").cloned().unwrap_or(Value::from(1)),
+            }));
+        }
+    }
+
+    let error_counters = db.counters("error_fingerprint").unwrap_or_default();
+    let trace_counters = db.counters("task_trace").unwrap_or_default();
+    let evidence_stats = db.evidence_stats().unwrap_or_default();
+    let promotions = db.promotions_by_kind().unwrap_or_default();
+    let job_status = db.job_status_counts().unwrap_or_default();
+    let recent_events = db.recent_events(5).unwrap_or_default();
+    let due_reviews = db.list_reviews("due").map(|v| v.len()).unwrap_or(0);
+    let active_jobs = ["queued", "running", "waiting_approval"]
+        .iter()
+        .map(|s| job_status.get(*s).copied().unwrap_or(0))
+        .sum::<usize>();
+    let mut ranked_errors: Vec<&Counter> = error_counters
+        .iter()
+        .filter(|c| c.failures > 0)
+        .collect();
+    ranked_errors.sort_by(|a, b| b.failures.cmp(&a.failures).then_with(|| a.key.cmp(&b.key)));
+    let failure_fingerprints: Vec<&str> = ranked_errors
+        .iter()
+        .take(5)
+        .map(|c| c.key.as_str())
+        .collect();
+    let failures: Vec<Value> = ranked_errors
+        .iter()
+        .take(5)
+        .map(|c| {
+            serde_json::json!({
+                "fingerprint": c.key,
+                "tool": c.tool,
+                "target": c.target,
+                "failures": c.failures,
+            })
+        })
+        .collect();
+    let evidence_total: usize = evidence_stats.values().sum();
+    let promotions_total: usize = promotions.values().sum();
+    let truth = serde_json::json!({
+        "trigger": trigger,
+        "project": project,
+        "recalled_blocks": labels.len(),
+        "error_patterns": error_counters.len(),
+        "task_traces": trace_counters.len(),
+        "rule_promotions": promotions.get("rule").copied().unwrap_or(0),
+        "skill_promotions": promotions.get("skill").copied().unwrap_or(0),
+        "entity_count": error_counters.len() + trace_counters.len() + promotions_total,
+        "evidence_records": evidence_total,
+        "links": links.len(),
+        "recall_truncated": truncation.get("truncated").and_then(Value::as_bool).unwrap_or(false),
+        "recall_served_blocks": truncation.get("served_blocks").and_then(Value::as_u64).unwrap_or(0),
+        "recall_omitted_blocks": truncation.get("omitted_blocks").and_then(Value::as_u64).unwrap_or(0),
+    });
+    let matters_now = serde_json::json!({
+        "failures": failures,
+        "active_jobs": active_jobs,
+        "job_status": job_status,
+        "due_reviews": due_reviews,
+        "recent_events": recent_events,
+    });
+    let mut next: Vec<String> = Vec::new();
+    if due_reviews > 0 {
+        next.push(format!(
+            "Verify {due_reviews} due review(s) before promoting new rules or skills."
+        ));
+    }
+    if !failures.is_empty() {
+        next.push(format!(
+            "Check the top {} recorded failure pattern(s) before retrying similar work.",
+            failures.len()
+        ));
+    }
+    if active_jobs > 0 {
+        next.push(format!(
+            "Inspect {active_jobs} active execution job(s) via /v1/executions."
+        ));
+    }
+    if next.is_empty() {
+        next.push("Proceed with the task; no pending harness interventions.".into());
+    }
+    if let Some(obj) = value.as_object_mut() {
+        let context = serde_json::json!({
+            "generated_at": now_rfc3339(),
+            "error_counters": error_counters.len(),
+            "failure_fingerprints": failure_fingerprints,
+            "task_traces": trace_counters.len(),
+            "active_jobs": active_jobs,
+            "job_status": job_status,
+            "due_reviews": due_reviews,
+            "recent_events": recent_events,
+        });
+        obj.insert("context".into(), context);
+        obj.insert(
+            "entities".into(),
+            serde_json::json!({
+                "kinds": ontology::ENTITY_KINDS,
+                "promotions": promotions,
+                "evidence": evidence_stats,
+            }),
+        );
+        obj.insert("links".into(), Value::Array(links));
+        obj.insert("truncation".into(), truncation);
+        obj.insert(
+            "packet".into(),
+            serde_json::json!({
+                "truth": truth,
+                "matters_now": matters_now,
+                "next": next,
+            }),
+        );
+    }
     Ok(value)
+}
+
+#[derive(Serialize, Clone, Debug, Default)]
+pub struct VerifyReport {
+    pub checked: usize,
+    pub confirmed: Vec<String>,
+    pub refuted: Vec<String>,
+    pub skipped: usize,
+    pub errors: Vec<String>,
+}
+
+/// Compare due promotions against their promotion-time counter baseline and
+/// settle the review automatically. Refuted rules/skills are archived in openkb.
+fn task_trace_counter_for(db: &Db, label: &str, key: &str) -> Option<Counter> {
+    if let Ok(Some(c)) = db.counter("task_trace", key) {
+        return Some(c);
+    }
+    let slug = label.strip_prefix("SkillDraft_").unwrap_or("");
+    db.counters("task_trace").ok()?.into_iter().find(|c| {
+        let candidate = artifact::skill_slug(&c.key);
+        candidate == key || candidate == slug
+    })
+}
+
+pub async fn auto_verify_due(state: &AppState) -> VerifyReport {
+    let mut report = VerifyReport::default();
+    let due = match state.db.list_reviews("due") {
+        Ok(v) => v,
+        Err(err) => {
+            report.errors.push(format!("list due reviews: {err}"));
+            return report;
+        }
+    };
+    for review in due {
+        let Some(label) = review.label.clone() else {
+            report.skipped += 1;
+            continue;
+        };
+        let Some(promotion) = state.db.get_promotion(&label).unwrap_or(None) else {
+            report.skipped += 1;
+            continue;
+        };
+        if review.kind != promotion.kind || !matches!(promotion.kind.as_str(), "rule" | "skill") {
+            report.skipped += 1;
+            continue;
+        }
+        let Some((baseline_failures, baseline_successes)) =
+            state.db.get_baseline(&label).unwrap_or(None)
+        else {
+            report.skipped += 1;
+            continue;
+        };
+        let (outcome, notes) = match promotion.kind.as_str() {
+            "rule" => {
+                let Some(counter) = state
+                    .db
+                    .counter("error_fingerprint", &promotion.key)
+                    .ok()
+                    .flatten()
+                else {
+                    report.skipped += 1;
+                    continue;
+                };
+                let failures = counter.failures;
+                if failures <= baseline_failures {
+                    (
+                        "confirmed",
+                        format!("error failures stayed at {failures} (baseline {baseline_failures})"),
+                    )
+                } else {
+                    (
+                        "refuted",
+                        format!("error failures rose from {baseline_failures} to {failures}"),
+                    )
+                }
+            }
+            "skill" => {
+                let Some(counter) = task_trace_counter_for(&state.db, &label, &promotion.key) else {
+                    report.skipped += 1;
+                    continue;
+                };
+                if counter.key != promotion.key {
+                    let _ = state.db.set_promotion_key(&label, &counter.key);
+                }
+                let successes = counter.successes;
+                if successes > baseline_successes {
+                    (
+                        "confirmed",
+                        format!(
+                            "task successes rose from {baseline_successes} to {successes}"
+                        ),
+                    )
+                } else {
+                    (
+                        "refuted",
+                        format!("task successes stayed at {successes} (baseline {baseline_successes})"),
+                    )
+                }
+            }
+            _ => {
+                report.skipped += 1;
+                continue;
+            }
+        };
+        report.checked += 1;
+        match update_review_outcome(state, review.id, outcome, Some(&notes)).await {
+            Ok(Some(_)) => {
+                if outcome == "confirmed" {
+                    report.confirmed.push(label.clone());
+                } else {
+                    report.refuted.push(label.clone());
+                    if let Err(err) = state.openkb.memory_archive(&label, true).await {
+                        report
+                            .errors
+                            .push(format!("archive {label} failed: {err}"));
+                    }
+                }
+            }
+            Ok(None) => report.errors.push(format!("review {} vanished", review.id)),
+            Err(err) => report.errors.push(format!("review {}: {err}", review.id)),
+        }
+    }
+    report
+}
+
+pub async fn record_execution(db: &Db, openkb: &dyn OpenKb, job: &Job) {
+    if !db.claim_execution_feedback(&job.id).unwrap_or(false) {
+        return;
+    }
+    let raw_sig = if job.prompt.trim().is_empty() {
+        job.id.clone()
+    } else {
+        job.prompt.clone()
+    };
+    let signature = normalize_task_signature(&raw_sig);
+    let success = job.status == "succeeded";
+    let strategy = format!("Executed via {} executor", job.executor);
+    let project = project_from_workspace(job.workspace.as_deref());
+    let label = format!("ReasoningTrace_job_{}", safe_token(&job.id, 24));
+    if let Err(err) = db.bump_trace_counter(
+        &signature,
+        success,
+        &job.executor,
+        &strategy,
+    ) {
+        tracing::warn!("[gateway] trace counter failed for {}: {err}", job.id);
+    }
+    let content = serde_json::json!({
+        "job_id": job.id,
+        "executor": job.executor,
+        "workspace": job.workspace,
+        "task_signature": signature,
+        "strategy": strategy,
+        "tools": [job.executor],
+        "success": success,
+        "status": job.status,
+        "exit_code": job.exit_code,
+        "cost_ms": 0,
+    })
+    .to_string();
+    let block = NewBlock {
+        label: label.clone(),
+        content,
+        description: Some(format!("Execution trace for job {}", one_line(&job.id, 60))),
+        tags: vec!["reasoning-trace".into(), "auto-generated".into()],
+        importance: 0.5,
+        memory_type: "reasoning-trace".into(),
+        durability: Some("candidate".into()),
+        prediction: None,
+        verify_by: None,
+        outcome: None,
+        project: project.clone(),
+        related_to: vec![],
+    };
+    match openkb.memory_set(&block).await {
+        Ok(()) => {
+            if let Err(err) = db.add_evidence("task_trace", &signature, &label) {
+                tracing::warn!("[gateway] evidence write failed for {}: {err}", job.id);
+            }
+        }
+        Err(err) => tracing::warn!("[gateway] trace memory write failed for {}: {err}", job.id),
+    }
+
+    if !success && matches!(job.status.as_str(), "failed" | "timeout") {
+        let target = job
+            .workspace
+            .clone()
+            .unwrap_or_else(|| job.executor.clone());
+        let error = job
+            .error
+            .clone()
+            .or_else(|| job.result.clone())
+            .filter(|e| !e.trim().is_empty())
+            .unwrap_or_else(|| format!("job {} ended with status {}", job.id, job.status));
+        let fp = build_error_fingerprint(&job.executor, &target, &error);
+        if let Err(err) = db.bump_error_counter(&fp, &job.executor, &target, &error) {
+            tracing::warn!("[gateway] error counter failed for {}: {err}", job.id);
+        }
+        let error_label = format!("ErrorEvent_{}_{}", fp, safe_token(&job.id, 24));
+        let error_block = NewBlock {
+            label: error_label.clone(),
+            content: serde_json::json!({
+                "fingerprint": fp,
+                "tool": job.executor,
+                "target": target,
+                "error": error,
+                "source": "tool-error",
+                "at": now_rfc3339(),
+            })
+            .to_string(),
+            description: Some(format!("Auto-captured failure in {}", one_line(&job.executor, 60))),
+            tags: vec!["error-event".into(), "auto-captured".into()],
+            importance: 0.6,
+            memory_type: "error-event".into(),
+            durability: Some("candidate".into()),
+            prediction: None,
+            verify_by: None,
+            outcome: None,
+            project,
+            related_to: vec![],
+        };
+        match openkb.memory_set(&error_block).await {
+            Ok(()) => {
+                if let Err(err) = db.add_evidence("error_fingerprint", &fp, &error_label) {
+                    tracing::warn!("[gateway] error evidence failed for {}: {err}", job.id);
+                }
+            }
+            Err(err) => tracing::warn!("[gateway] error memory write failed for {}: {err}", job.id),
+        }
+    }
 }
 
 pub async fn update_review_outcome(
@@ -693,21 +1332,46 @@ pub async fn update_review_outcome(
 ) -> Result<Option<Review>, String> {
     let outcome = outcome.trim();
     if outcome.is_empty() {
-        return Err("outcome must not be empty".to_string());
+        return Err("outcome must not be empty".into());
     }
-    let updated = state
+    let Some(review) = state
         .db
         .update_review_outcome(id, outcome, notes)
-        .map_err(|e| format!("db error: {e}"))?;
-    if let Some(review) = &updated {
-        if let Some(label) = &review.label {
-            if let Err(err) = state.openkb.memory_update_outcome(label, outcome).await {
-                tracing::warn!("[review] openkb outcome update failed for {label}: {err}");
+        .map_err(|e| e.to_string())?
+    else {
+        return Ok(None);
+    };
+    if let Some(label) = review.label.as_deref() {
+        if let Some(promotion) = state.db.get_promotion(label).map_err(|e| e.to_string())? {
+            if review.kind == promotion.kind && matches!(review.kind.as_str(), "rule" | "skill") {
+                state
+                    .openkb
+                    .memory_update_outcome(label, outcome)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                state
+                    .db
+                    .set_promotion_outcome(label, outcome)
+                    .map_err(|e| e.to_string())?;
+            } else if review.kind == "contradiction"
+                && matches!(outcome, "confirmed" | "passed" | "resolved")
+            {
+                if promotion.kind == "rule" {
+                    if let Ok(Some(c)) = state.db.counter("error_fingerprint", &promotion.key) {
+                        let _ = state.db.upsert_baseline(label, c.failures, c.successes);
+                    }
+                } else if promotion.kind == "skill" {
+                    if let Some(c) = task_trace_counter_for(&state.db, label, &promotion.key) {
+                        if c.key != promotion.key {
+                            let _ = state.db.set_promotion_key(label, &c.key);
+                        }
+                        let _ = state.db.upsert_baseline(label, c.failures, c.successes);
+                    }
+                }
             }
-            let _ = state.db.set_promotion_outcome(label, outcome);
         }
     }
-    Ok(updated)
+    Ok(Some(review))
 }
 
 #[derive(Serialize, Debug)]

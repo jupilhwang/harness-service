@@ -32,6 +32,17 @@ impl OpenKb for ToggleKb {
     async fn recall(&self, trigger: &str, project: Option<&str>) -> Result<Value, String> {
         self.inner.recall(trigger, project).await
     }
+    async fn memory_archive(&self, label: &str, archived: bool) -> Result<(), String> {
+        self.inner.memory_archive(label, archived).await
+    }
+    async fn traverse(
+        &self,
+        label: &str,
+        depth: u32,
+        relation: Option<&str>,
+    ) -> Result<Vec<Value>, String> {
+        self.inner.traverse(label, depth, relation).await
+    }
 }
 
 fn cfg(dir: &std::path::Path) -> Config {
@@ -60,6 +71,10 @@ fn cfg(dir: &std::path::Path) -> Config {
         min_skills: 3,
         auto_improve: false,
         scheduler_interval_secs: 0,
+        recall_max_chars: 32000,
+        recall_max_block_chars: 2000,
+        recall_max_blocks: 24,
+        recall_max_section_blocks: 8,
     }
 }
 

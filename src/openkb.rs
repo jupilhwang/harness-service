@@ -1,9 +1,16 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 
 use async_trait::async_trait;
+use serde::Serialize;
 use serde_json::Value;
 use tokio::process::Command;
+
+#[derive(Clone, Debug, Serialize)]
+pub struct RelatedLink {
+    pub label: String,
+    pub relation: String,
+}
 
 #[derive(Clone, Debug)]
 pub struct NewBlock {
@@ -18,6 +25,7 @@ pub struct NewBlock {
     pub verify_by: Option<String>,
     pub outcome: Option<String>,
     pub project: Option<String>,
+    pub related_to: Vec<RelatedLink>,
 }
 
 #[async_trait]
@@ -25,6 +33,13 @@ pub trait OpenKb: Send + Sync {
     async fn memory_set(&self, block: &NewBlock) -> Result<(), String>;
     async fn memory_get(&self, label: &str) -> Result<Option<Value>, String>;
     async fn memory_update_outcome(&self, label: &str, outcome: &str) -> Result<(), String>;
+    async fn memory_archive(&self, label: &str, archived: bool) -> Result<(), String>;
+    async fn traverse(
+        &self,
+        label: &str,
+        depth: u32,
+        relation: Option<&str>,
+    ) -> Result<Vec<Value>, String>;
     async fn recall(&self, trigger: &str, project: Option<&str>) -> Result<Value, String>;
 }
 
@@ -52,8 +67,31 @@ impl CliOpenKb {
     }
 }
 
+pub const MAX_MEMORY_CONTENT_CHARS: usize = 8000;
+
 fn truncate(s: &str, max: usize) -> String {
     s.chars().take(max).collect()
+}
+
+/// Bound memory writes before they reach openkb, keeping an explicit marker
+/// when content is truncated so oversized data cannot bloat future recalls.
+pub fn bounded_content(s: &str, max_chars: usize) -> (String, Option<usize>) {
+    let max_chars = max_chars.max(1);
+    if s.len() <= max_chars {
+        return (s.to_string(), None);
+    }
+    let original = s.chars().count();
+    if original <= max_chars {
+        return (s.to_string(), None);
+    }
+    let marker = format!("\n… [truncated: {original} chars]");
+    let marker_len = marker.chars().count();
+    if max_chars <= marker_len + 1 {
+        return (s.chars().take(max_chars).collect(), Some(original));
+    }
+    let mut out: String = s.chars().take(max_chars - marker_len).collect();
+    out.push_str(&marker);
+    (out, Some(original))
 }
 
 fn tag_json(tags: &[String]) -> String {
@@ -63,6 +101,7 @@ fn tag_json(tags: &[String]) -> String {
 #[async_trait]
 impl OpenKb for CliOpenKb {
     async fn memory_set(&self, block: &NewBlock) -> Result<(), String> {
+        let (content, _) = bounded_content(&block.content, MAX_MEMORY_CONTENT_CHARS);
         let mut args: Vec<String> = vec![
             "memory".into(),
             "set".into(),
@@ -70,7 +109,7 @@ impl OpenKb for CliOpenKb {
             "--label".into(),
             block.label.clone(),
             "--content".into(),
-            block.content.clone(),
+            content,
             "--importance".into(),
             format!("{:.2}", block.importance),
             "--tags".into(),
@@ -95,6 +134,10 @@ impl OpenKb for CliOpenKb {
         }
         if let Some(p) = &block.project {
             args.extend(["--scope".into(), "project".into(), "--project".into(), p.clone()]);
+        }
+        if !block.related_to.is_empty() {
+            let links = serde_json::to_string(&block.related_to).unwrap_or_else(|_| "[]".to_string());
+            args.extend(["--related-to".into(), links]);
         }
         let (ok, stdout, stderr) = self.run(&args).await?;
         if ok {
@@ -152,6 +195,57 @@ impl OpenKb for CliOpenKb {
         }
     }
 
+    async fn memory_archive(&self, label: &str, archived: bool) -> Result<(), String> {
+        let args: Vec<String> = vec![
+            "memory".into(),
+            "update".into(),
+            "--json".into(),
+            "--label".into(),
+            label.into(),
+            "--archived".into(),
+            archived.to_string(),
+        ];
+        let (ok, stdout, stderr) = self.run(&args).await?;
+        if ok {
+            Ok(())
+        } else {
+            Err(format!(
+                "openkb memory archive failed: {} {}",
+                truncate(&stderr, 300),
+                truncate(&stdout, 300)
+            ))
+        }
+    }
+
+    async fn traverse(
+        &self,
+        label: &str,
+        depth: u32,
+        relation: Option<&str>,
+    ) -> Result<Vec<Value>, String> {
+        let mut args: Vec<String> = vec![
+            "memory".into(),
+            "traverse".into(),
+            "--json".into(),
+            "--label".into(),
+            label.into(),
+            "--depth".into(),
+            depth.to_string(),
+        ];
+        if let Some(relation) = relation {
+            args.extend(["--relation".into(), relation.into()]);
+        }
+        let (ok, stdout, stderr) = self.run(&args).await?;
+        if !ok {
+            return Err(format!(
+                "openkb memory traverse failed: {} {}",
+                truncate(&stderr, 300),
+                truncate(&stdout, 300)
+            ));
+        }
+        parse_traverse(&stdout)
+    }
+
     async fn recall(&self, trigger: &str, project: Option<&str>) -> Result<Value, String> {
         let mut args: Vec<String> = vec![
             "memory".into(),
@@ -174,6 +268,36 @@ impl OpenKb for CliOpenKb {
         serde_json::from_str(stdout.trim())
             .map_err(|e| format!("invalid recall JSON: {e}"))
     }
+}
+
+fn parse_traverse(stdout: &str) -> Result<Vec<Value>, String> {
+    let parsed: Value = serde_json::from_str(stdout.trim())
+        .map_err(|e| format!("invalid traverse JSON: {e}"))?;
+    match parsed.get("result") {
+        Some(Value::Array(items)) => Ok(items.clone()),
+        _ => Err(format!("invalid traverse result: {}", truncate(stdout, 200))),
+    }
+}
+
+fn related_links(block: &Value) -> Vec<(String, String)> {
+    block
+        .get("related_to")
+        .and_then(Value::as_array)
+        .map(|links| {
+            links
+                .iter()
+                .filter_map(|l| {
+                    let label = l.get("label")?.as_str()?.to_string();
+                    let relation = l
+                        .get("relation")
+                        .and_then(Value::as_str)
+                        .unwrap_or("related_to")
+                        .to_string();
+                    Some((label, relation))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Deterministic in-memory backend used by unit/integration tests.
@@ -201,9 +325,10 @@ impl MemoryOpenKb {
 #[async_trait]
 impl OpenKb for MemoryOpenKb {
     async fn memory_set(&self, block: &NewBlock) -> Result<(), String> {
+        let (content, _) = bounded_content(&block.content, MAX_MEMORY_CONTENT_CHARS);
         let value = serde_json::json!({
             "label": block.label,
-            "content": block.content,
+            "content": content,
             "description": block.description,
             "tags": block.tags,
             "importance": block.importance,
@@ -213,6 +338,7 @@ impl OpenKb for MemoryOpenKb {
             "verify_by": block.verify_by,
             "outcome": block.outcome,
             "project": block.project,
+            "related_to": block.related_to,
         });
         self.blocks
             .lock()
@@ -234,12 +360,149 @@ impl OpenKb for MemoryOpenKb {
         Ok(())
     }
 
+    async fn memory_archive(&self, label: &str, archived: bool) -> Result<(), String> {
+        if let Some(v) = self.blocks.lock().unwrap().get_mut(label) {
+            if let Some(obj) = v.as_object_mut() {
+                obj.insert("archived".into(), Value::Bool(archived));
+            }
+        }
+        Ok(())
+    }
+
+    async fn traverse(
+        &self,
+        label: &str,
+        depth: u32,
+        relation: Option<&str>,
+    ) -> Result<Vec<Value>, String> {
+        let blocks = self.blocks.lock().unwrap();
+        let mut hits: Vec<(String, u32)> = Vec::new();
+        let mut visited: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut queue: VecDeque<(String, u32)> = VecDeque::new();
+        visited.insert(label.to_string());
+        queue.push_back((label.to_string(), 0));
+        while let Some((current, d)) = queue.pop_front() {
+            if d >= depth {
+                continue;
+            }
+            let Some(block) = blocks.get(&current) else {
+                continue;
+            };
+            for (next, rel) in related_links(block) {
+                if relation.is_some_and(|r| r != rel) {
+                    continue;
+                }
+                if visited.insert(next.clone()) {
+                    hits.push((next.clone(), d + 1));
+                    queue.push_back((next, d + 1));
+                }
+            }
+        }
+        hits.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        Ok(hits
+            .into_iter()
+            .map(|(label, depth)| serde_json::json!({"label": label, "depth": depth}))
+            .collect())
+    }
+
     async fn recall(&self, trigger: &str, project: Option<&str>) -> Result<Value, String> {
-        let blocks: Vec<Value> = self.blocks.lock().unwrap().values().cloned().collect();
+        let blocks: Vec<Value> = self
+            .blocks
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|block| block.get("archived").and_then(Value::as_bool) != Some(true))
+            .cloned()
+            .collect();
         Ok(serde_json::json!({
             "trigger": trigger,
             "project": project,
             "blocks": blocks,
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn block(label: &str, links: Vec<(&str, &str)>) -> NewBlock {
+        NewBlock {
+            label: label.into(),
+            content: format!("content for {label}"),
+            description: None,
+            tags: vec![],
+            importance: 0.5,
+            memory_type: "analysis".into(),
+            durability: None,
+            prediction: None,
+            verify_by: None,
+            outcome: None,
+            project: None,
+            related_to: links
+                .into_iter()
+                .map(|(label, relation)| RelatedLink {
+                    label: label.into(),
+                    relation: relation.into(),
+                })
+                .collect(),
+        }
+    }
+
+    #[tokio::test]
+    async fn memory_traverse_is_depth_and_relation_limited() {
+        let kb = MemoryOpenKb::default();
+        kb.memory_set(&block("a", vec![("b", "evidenced_by"), ("c", "derived_from")]))
+            .await
+            .unwrap();
+        kb.memory_set(&block("b", vec![("d", "evidenced_by")])).await.unwrap();
+        let all = kb.traverse("a", 2, None).await.unwrap();
+        assert_eq!(all.len(), 3);
+        let one = kb.traverse("a", 1, None).await.unwrap();
+        assert_eq!(one.len(), 2);
+        let typed = kb.traverse("a", 2, Some("evidenced_by")).await.unwrap();
+        assert_eq!(typed.len(), 2);
+        assert_eq!(typed[0]["label"], "b");
+        assert_eq!(typed[1]["depth"], 2);
+    }
+
+    #[tokio::test]
+    async fn memory_archive_marks_block() {
+        let kb = MemoryOpenKb::default();
+        kb.memory_set(&block("a", vec![])).await.unwrap();
+        kb.memory_archive("a", true).await.unwrap();
+        assert_eq!(kb.get_sync("a").unwrap()["archived"], true);
+        assert!(kb.recall("before_task", None).await.unwrap()["blocks"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+        kb.memory_archive("a", false).await.unwrap();
+        assert_eq!(kb.get_sync("a").unwrap()["archived"], false);
+        assert_eq!(
+            kb.recall("before_task", None).await.unwrap()["blocks"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn memory_set_bounds_oversized_content() {
+        let kb = MemoryOpenKb::default();
+        let huge = "x".repeat(MAX_MEMORY_CONTENT_CHARS + 500);
+        let mut oversized = block("big", vec![]);
+        oversized.content = huge;
+        kb.memory_set(&oversized).await.unwrap();
+        let stored = kb.get_sync("big").unwrap();
+        let content = stored["content"].as_str().unwrap();
+        assert!(content.chars().count() <= MAX_MEMORY_CONTENT_CHARS);
+        assert!(content.contains(&format!(
+            "[truncated: {} chars]",
+            MAX_MEMORY_CONTENT_CHARS + 500
+        )));
+        let (short, none) = bounded_content("small", MAX_MEMORY_CONTENT_CHARS);
+        assert_eq!(short, "small");
+        assert!(none.is_none());
     }
 }

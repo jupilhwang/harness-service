@@ -15,7 +15,9 @@
 | `HARNESS_LLM_BASE_URL` | 없음 | OpenAI 호환 base URL (예: `https://api.openai.com/v1`) |
 | `HARNESS_LLM_MODEL` | 없음 | `llm` executor 모델명 |
 | `HARNESS_LLM_API_KEY` | 없음 | LLM API 키 (로그/알림에 기록하지 않음) |
-| `HARNESS_TELEGRAM_TOKEN` | 없음 | 봇 토큰. 설정 시 아웃바운드 polling 시작 |
+| `HARNESS_TELEGRAM_TOKEN` | 없음 | 봇 토큰. 설정 시 아웃바운드 polling 시작. 미설정 시 `HARNESS_DOTENV`의 `api_token` 사용 |
+| `HARNESS_DOTENV` | `./.env` | `telegram_bot`(봇 사용자명, `@` 유무 가능)와 `api_token`을 읽을 dotenv 파일 경로 |
+| `HARNESS_TELEGRAM_MODEL` | `opencode-go/deepseek-v4.1-flash` | Telegram ACP 세션 기본 모델 |
 | `HARNESS_TELEGRAM_ALLOWLIST` | 빈 값 | 허용 chat id 목록(쉼표 구분). 토큰만 있고 비어 있으면 polling 비활성 |
 | `HARNESS_TELEGRAM_CHAT_ID` | 없음 | 리뷰 만료/알림 기본 chat id |
 | `HARNESS_COMPUTE_RUNTIME` | `docker` | compute-use 컨테이너 런타임 |
@@ -28,6 +30,7 @@
 | `HARNESS_MIN_SKILLS` | `3` | 스킬 초안 승격 임계값 |
 | `HARNESS_AUTO_IMPROVE` | `1` | `session-end` 수신 시 자동 승격(apply) 실행 |
 | `HARNESS_SCHEDULER_INTERVAL_SECS` | `3600` | 주기 작업 간격(초), `0`이면 비활성 |
+| `HARNESS_RECALL_INJECT` | 없음 | `1`이면 OpenCode session-recall이 첫 메시지에 서비스 recall(`session_start`+`before_task`)을 `<openkb-context>`로 주입(opt-in, 기본 꺼짐) |
 
 ## API 요약
 
@@ -52,14 +55,16 @@
 
 ## Telegram Bot
 
-1. `HARNESS_TELEGRAM_TOKEN`, `HARNESS_TELEGRAM_ALLOWLIST`(본인 chat id), 선택 `HARNESS_TELEGRAM_CHAT_ID` 설정 후 `serve`.
+1. `HARNESS_TELEGRAM_TOKEN`, `HARNESS_TELEGRAM_ALLOWLIST`(본인 chat id), 선택 `HARNESS_TELEGRAM_CHAT_ID` 설정 후 `serve`. 토큰 미설정 시 `HARNESS_DOTENV`(기본 `./.env`)에 `telegram_bot`(예: `OpenCodeJhwangBot` 또는 `@OpenCodeJhwangBot`)과 함께 `api_token`이 있으면 이를 봇 토큰으로 사용한다.
 2. 아웃바운드 `getUpdates` polling만 사용하므로 웹훅/터널 불필요.
 3. 명령:
    - `/status`, `/reviews`, `/improve [apply]`
+   - `/new`: 현재 chat의 OpenCode 세션 맥락 초기화(다음 프롬프트부터 새 세션)
    - `/approve <job_id>`, `/reject <job_id>`, `/cancel <job_id>`
    - `/exec [executor] <prompt>`
    - `/exec <executor> <workspace> :: <prompt>` (예: `/exec opencode ~/work/app :: fix failing test`)
-   - 일반 텍스트는 기본 라우팅(`llm`)
+   - 일반 텍스트: OpenCode ACP(`opencode acp`) 세션으로 기본 라우팅. 모델은 `HARNESS_TELEGRAM_MODEL`(기본 `opencode-go/deepseek-v4.1-flash`, DeepSeek V4.1 Flash 1214)를 사용한다. 응답 토큰은 Telegram 메시지 실시간 `editMessageText`로 스트리밍되며, chat별 순차 실행 및 세션 재개(`session/resume`)가 적용된다. 작업 디렉터리는 `HARNESS_WORKSPACE_ROOTS`의 첫 경로(또는 `/exec` 지정 workspace)이며 이 목록 안의 경로만 허용된다.
+   - 봇 토큰 테스트 시 `getUpdates` long polling과 병행해 외부 도구로 `getUpdates`를 호출하면 update가 분산되므로 운영 중 직접 `getUpdates` 호출을 피한다.
 
 ## Executor 동작
 
@@ -74,10 +79,10 @@
 
 `integrations/opencode/harness-service-client.ts`가 서비스 이벤트 클라이언트다.
 
-- 기능 플래그: `HARNESS_SERVICE_URL`이 설정될 때만 활성화.
+- 기능 플래그: 환경변수 `HARNESS_SERVICE_URL` 또는 플래그 파일 `~/.config/harness-service/enabled`가 있으면 활성화(파일 모드 기본 URL `http://127.0.0.1:7788`, 선택적 토큰 파일 `~/.config/harness-service/token`).
 - 서비스 미가용 시 이벤트를 `HARNESS_EVENT_BUFFER`(기본 `~/.cache/harness-service/event-queue.json`)에 최대 1000개까지 버퍼링하고 다음 요청에서 idempotent하게 재전송.
 - 매핑: `toolErrorEvent`, `correctionEvent`, `sessionStartEvent`, `toolCallEvent`, `sessionEndEvent`.
-- 기존 embedded 경로(plugin의 `memory improve`, `weekly-self-improve.sh`)는 `HARNESS_SERVICE_URL` 병행 검증이 끝날 때까지 유지하고, 이후 아래를 중지한다.
+- 기존 embedded 경로(`openkb memory improve` 폴 백)는 서비스 클라이언트가 없을 때만 실행된다. slim self-improve hook은 서비스 클라이언트가 있으면 이벤트 전송 후 조기 반환하므로 legacy promote를 함께 실행하지 않는다. 클라이언트 미설정 시 장애 fallback으로 유지된다.
 
 ## 주간 작업 이관 (Phase 3/6)
 
@@ -91,8 +96,8 @@
 1. 서비스 `serve`를 launchd에 등록한다 (`deploy/com.jhwang.harness-service.plist.example` 참고).
 2. `harness-service status`/`doctor`, Telegram 테스트로 정상 동작 확인.
 3. `launchctl unload ~/Library/LaunchAgents/com.openkb.improve.plist`로 기존 주간 스크립트 중지.
-4. OpenCode plugin adapter를 켜고(`HARNESS_SERVICE_URL`) 세션 recall/guard/스킬 생성 동작을 확인.
-5. 문제 시 `HARNESS_SERVICE_URL` 제거 + 기존 launchd 재로드로 롤백.
+4. OpenCode plugin adapter를 enabled 플래그 파일 또는 `HARNESS_SERVICE_URL`로 켜고 세션 이벤트 수신/recall/guard/스킬 생성 동작을 확인.
+5. 문제 시 enabled 플래그 파일 또는 `HARNESS_SERVICE_URL`을 제거해 서비스 전송을 끈다(legacy 폴 백이 남아 있어 기존 동작으로 복귀).
 
 ## 로컬 설치 상태 (이 머신)
 
@@ -100,11 +105,14 @@
 - 실행 wrapper: `~/.config/harness-service/run.sh`, 환경 파일: `~/.config/harness-service/env` (chmod 600).
 - 상태 DB: `~/.local/state/harness-service/state.sqlite3`.
 - OpenCode adapter 활성화 플래그: `~/.config/harness-service/enabled` (파일이 있으면 플러그인이 `http://127.0.0.1:7788`으로 이벤트 전송; 필요 시 `~/.config/harness-service/token`에 API 토큰).
+- 운영 확인(2026-12-26): `enabled` 파일 존재 및 최근 이벤트(`tool-call`/`session-end`/`tool-error`/`session-start`)가 harness DB에 적재됨을 확인. `HARNESS_RECALL_INJECT`는 미설정(꺼짐). `com.openkb.serve`도 2026-12-26 패치 바이너리로 재시작해 harness `/mcp` `workspace` skills/skill 조회로 `~/.agents/skills` 목록/로드 확인.
+- recall 주입 검증(2026-12-29): `HARNESS_RECALL_INJECT=1 opencode run --standalone` 세션 export에서 `<openkb-context>` 주입(Reasoning Traces/Error Prevention Rules, 2,459자)을 확인했고, 미설정 세션은 주입되지 않음을 확인. 기본값은 꺼짐 유지.
 - OpenCode MCP 등록: `~/.config/opencode/opencode.jsonc`의 `mcp.harness-service` = `http://127.0.0.1:7788/mcp` (openkb MCP 직접 등록 제거). `HARNESS_API_TOKEN` 설정 시 MCP 요청에도 `Authorization: Bearer` 헤더 필요.
 - Claude/Codex MCP 등록: `~/.claude/settings.json`, `~/.claude/plugins/openkb/.mcp.json`, `~/.codex/config.toml` 모두 `harness-service` = `http://127.0.0.1:7788/mcp`. Claude openkb plugin hook의 직접 openkb 호출은 제거(recall은 `HARNESS_RECALL_INJECT=1`일 때만 서비스 경유).
 - 기존 `com.openkb.improve` launchd는 `launchctl disable` + bootout으로 비활성화됨. 재활성화: `launchctl enable gui/$(id -u)/com.openkb.improve && launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.openkb.improve.plist`.
-- 설정 변경 후 재시작: `launchctl kickstart -k gui/$(id -u)/com.jhwang.harness-service`.
-- LLM executor: 로컬 omlx(`http://127.0.0.1:8001/v1`, `Qwen4-35B-A3B-UD-Q4_K_M`)로 설정됨. API 키는 env 파일에서 파일 참조로 읽고 저장소/문서에 남기지 않는다.
+- 설정 변경 후 재시작: `launchctl kickstart -k gui/$(id -u)/com.jhwang.harness-service`. openkb HTTP 서버: `launchctl kickstart -k gui/$(id -u)/com.openkb.serve`.
+- openkb 바이너리 교체 후 `-9`/미기동 상태라면 `launchctl print gui/$(id -u)/com.openkb.serve`에서 codesign 사유를 확인하고, 설치 바이너리의 provenance 속성 제거 및 ad-hoc 서명 상태를 점검한다(이번 작업에서는 launchd KeepAlive가 재기동해 복구됨).
+- LLM executor: 로컬 omlx(`http://127.0.0.1:8001/v1`, `Qwen4-35B-A3B-UD-Q4_K_M`)로 설정됨. API 키는 env 파일에서 파일 참조로 읽고 저장소/문서에 남기지 않는다. 2026-12-26 live `llm` job(`job_1798283104142_1`) succeeded: `context` job log의 before_task recall, `task_traces` 카운터 0→1, openkb `ReasoningTrace_job_*` 블록/evidence 생성 확인.
 - compute-use: Colima VM(`brew services start colima`, launch agent `sh.brew.colima`)의 Docker runtime 사용. `DOCKER_CONTEXT=colima`, `HARNESS_COMPUTE_IMAGE=harness-compute:local`(로컬 검증용 이미지; 실제 에이전트 이미지로 교체).
 - OpenCode는 재시작해야 수정된 플러그인/클라이언트가 적용됨.
 

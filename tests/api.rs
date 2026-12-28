@@ -41,6 +41,10 @@ fn base_config(dir: &std::path::Path) -> Config {
         min_skills: 3,
         auto_improve: false,
         scheduler_interval_secs: 0,
+        recall_max_chars: 32000,
+        recall_max_block_chars: 2000,
+        recall_max_blocks: 24,
+        recall_max_section_blocks: 8,
     }
 }
 
@@ -309,6 +313,9 @@ async fn opencode_executor_uses_workspace_and_respects_allowlist() {
     let result = done["job"]["result"].as_str().unwrap();
     assert!(result.contains(&format!("cwd={}", allowed.canonicalize().unwrap().display())));
     assert!(result.contains("args=run fix bug"));
+    let logs = done["logs"].as_array().unwrap();
+    assert!(logs.iter().any(|l| l["stream"] == "context"
+        && l["line"].as_str().unwrap().contains("before_task recall:")));
 }
 
 #[tokio::test]
@@ -545,6 +552,7 @@ async fn mcp_exposes_harness_tools_and_routes_recall_through_service() {
     let tools = list["result"]["tools"].as_array().unwrap();
     assert!(tools.iter().any(|t| t["name"] == "harness_recall"));
     assert!(tools.iter().any(|t| t["name"] == "harness_status"));
+    assert!(tools.iter().any(|t| t["name"] == "harness_traverse"));
 
     let status = client
         .post(format!("{base}/mcp"))
@@ -580,6 +588,24 @@ async fn mcp_exposes_harness_tools_and_routes_recall_through_service() {
     let text = recall["result"]["content"][0]["text"].as_str().unwrap();
     let parsed: Value = serde_json::from_str(text).unwrap();
     assert_eq!(parsed["project"], "harness-service");
+    assert!(parsed["packet"]["truth"].is_object());
+
+    let traverse = client
+        .post(format!("{base}/mcp"))
+        .json(&json!({
+            "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+            "params": {"name": "harness_traverse", "arguments": {"label": "missing-label", "depth": 2}}
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(traverse["result"]["isError"], false);
+    let traverse_text = traverse["result"]["content"][0]["text"].as_str().unwrap();
+    let traverse_parsed: Value = serde_json::from_str(traverse_text).unwrap();
+    assert!(traverse_parsed["results"].is_array());
 }
 
 async fn fake_openkb_mcp(headers: HeaderMap, Json(body): Json<Value>) -> Response {
@@ -721,7 +747,7 @@ async fn dashboard_page_and_overview_report_all_subsystems() {
     let mut cfg = base_config(dir.path());
     cfg.openkb_bin = "false".into();
     cfg.compute_runtime = "false".into();
-    let (base, _state, client) = start_service(cfg).await;
+    let (base, state, client) = start_service(cfg).await;
 
     let page = client.get(format!("{base}/dashboard")).send().await.unwrap();
     assert_eq!(page.status(), 200);
@@ -742,4 +768,41 @@ async fn dashboard_page_and_overview_report_all_subsystems() {
     assert_eq!(overview["llm"]["configured"], false);
     assert_eq!(overview["telegram"]["configured"], false);
     assert!(overview["clients"]["mcp"].is_array());
+    assert_eq!(overview["semantic_spine"]["ontology"]["entity_kinds"], 7);
+    assert_eq!(overview["semantic_spine"]["ontology"]["relations"], 6);
+    assert!(overview["semantic_spine"]["knowledge_graph"]["evidence_total"].is_number());
+    assert!(overview["semantic_spine"]["context_graph"]["recall_packet_enabled"].as_bool().unwrap());
+    assert!(overview["semantic_spine"]["procedural_graph"]["promotions_total"].is_number());
+    assert!(overview["semantic_spine"]["ai_agent"]["jobs_by_status"].is_object());
+    assert!(overview["semantic_spine"]["trace_learn"]["reviews_total"].is_number());
+
+    state
+        .db
+        .create_review("rule", "label-due", "due", "pred", "2000-01-01")
+        .unwrap();
+    state
+        .db
+        .create_review("rule", "label-future", "future", "pred", "2999-01-01")
+        .unwrap();
+    let overview: Value = client
+        .get(format!("{base}/v1/overview"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let status: Value = client
+        .get(format!("{base}/v1/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(overview["semantic_spine"]["trace_learn"]["due_reviews"], 1);
+    assert_eq!(
+        overview["semantic_spine"]["trace_learn"]["due_reviews"],
+        status["due_reviews"]
+    );
 }

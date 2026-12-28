@@ -18,7 +18,7 @@ fn harness_tools() -> Vec<Value> {
     vec![
         json!({
             "name": "harness_recall",
-            "description": "Recall memory through harness-service (project-scoped when project is given). Triggers: session_start, before_task, before_delegate, on_failure.",
+            "description": "Recall memory through harness-service (project-scoped when project is given) and return an enriched ContextPacket with graph links and live harness state. Triggers: session_start, before_task, before_delegate, on_failure.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -49,6 +49,19 @@ fn harness_tools() -> Vec<Value> {
                 "properties": {"filter": {"type": "string", "enum": ["all", "pending", "due"]}}
             }
         }),
+        json!({
+            "name": "harness_traverse",
+            "description": "Traverse openkb graph links from a memory block label.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "label": {"type": "string"},
+                    "depth": {"type": "integer", "minimum": 1},
+                    "relation": {"type": "string"}
+                },
+                "required": ["label"]
+            }
+        }),
     ]
 }
 
@@ -61,7 +74,8 @@ fn rewrite_initialize(mut body: Value) -> Value {
         result["instructions"] = json!(
             "Harness Service MCP boundary. Prefer harness_recall for session/task recall. \
              openkb tools are proxied through harness-service; openkb_memory action=recall \
-             is routed through harness-service recall (pass project when known)."
+             is routed through harness-service recall (pass project when known). \
+             Use harness_traverse to inspect explicit graph links between entities."
         );
     }
     body
@@ -154,6 +168,36 @@ async fn call_harness(state: &AppState, name: &str, args: &Value) -> Value {
                 .list_reviews(filter)
                 .map_err(|e| e.to_string())
                 .and_then(|v| serde_json::to_value(v).map_err(|e| e.to_string()))
+        }
+        "harness_traverse" => {
+            let label = args
+                .get("label")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            match label {
+                Some(label) => {
+                    let depth = args
+                        .get("depth")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(2)
+                        .clamp(1, 10) as u32;
+                    let relation = args.get("relation").and_then(Value::as_str);
+                    state
+                        .openkb
+                        .traverse(label, depth, relation)
+                        .await
+                        .map(|items| {
+                            json!({
+                                "label": label,
+                                "depth": depth,
+                                "relation": relation,
+                                "results": items,
+                            })
+                        })
+                }
+                None => Err("label must not be empty".to_string()),
+            }
         }
         other => Err(format!("unknown tool: {other}")),
     };

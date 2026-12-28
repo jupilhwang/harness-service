@@ -9,6 +9,7 @@ pub mod gateway;
 pub mod mcp;
 pub mod normalize;
 pub mod notify;
+pub mod ontology;
 pub mod openkb;
 pub mod scheduler;
 pub mod state;

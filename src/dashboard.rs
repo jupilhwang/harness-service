@@ -1,6 +1,7 @@
 //! Read-only operations dashboard: one aggregate `/v1/overview` endpoint and
 //! a self-contained HTML page at `/dashboard`.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -8,6 +9,7 @@ use axum::response::Html;
 use serde_json::{json, Value};
 
 use crate::engine;
+use crate::ontology;
 use crate::state::AppState;
 
 pub async fn dashboard_page() -> Html<&'static str> {
@@ -333,6 +335,63 @@ fn recent_jobs(state: &AppState) -> Vec<Value> {
         .collect()
 }
 
+fn semantic_spine_overview(state: &AppState) -> Value {
+    let (events, error_patterns, task_traces) = state
+        .db
+        .status_counts()
+        .unwrap_or((0, 0, 0));
+    let evidence = state.db.evidence_stats().unwrap_or_default();
+    let evidence_total: usize = evidence.values().sum();
+    let promotions = state.db.promotions_by_kind().unwrap_or_default();
+    let promotions_total: usize = promotions.values().sum();
+    let reviews = state.db.list_reviews("all").unwrap_or_default();
+    let mut review_outcomes: BTreeMap<String, usize> = BTreeMap::new();
+    for review in &reviews {
+        *review_outcomes.entry(review.outcome.clone()).or_insert(0) += 1;
+    }
+    let due_reviews = state.db.list_reviews("due").map(|v| v.len()).unwrap_or(0);
+    let jobs = state.db.job_status_counts().unwrap_or_default();
+    let active_jobs: usize = ["queued", "running", "waiting_approval"]
+        .iter()
+        .map(|s| jobs.get(*s).copied().unwrap_or(0))
+        .sum();
+    json!({
+        "ontology": {
+            "entity_kinds": ontology::ENTITY_KINDS.len(),
+            "relations": ontology::RELATIONS.len(),
+            "kinds": ontology::ENTITY_KINDS,
+            "relation_types": ontology::RELATIONS,
+        },
+        "knowledge_graph": {
+            "evidence_total": evidence_total,
+            "evidence_by_kind": evidence,
+            "entity_count": error_patterns + task_traces + promotions_total,
+        },
+        "context_graph": {
+            "events": events,
+            "error_patterns": error_patterns,
+            "task_traces": task_traces,
+            "recall_packet_enabled": true,
+        },
+        "procedural_graph": {
+            "promotions_total": promotions_total,
+            "promotions_by_kind": promotions,
+            "pending_reviews": review_outcomes.get("pending").copied().unwrap_or(0),
+        },
+        "ai_agent": {
+            "active_jobs": active_jobs,
+            "jobs_by_status": jobs,
+            "auto_improve": state.config.auto_improve,
+        },
+        "trace_learn": {
+            "reviews_total": reviews.len(),
+            "review_outcomes": review_outcomes,
+            "due_reviews": due_reviews,
+            "evidence_total": evidence_total,
+        },
+    })
+}
+
 pub async fn overview(state: &AppState) -> Value {
     let (openkb, compute, llm) = tokio::join!(
         openkb_overview(state),
@@ -393,5 +452,6 @@ pub async fn overview(state: &AppState) -> Value {
         "telegram": telegram_overview(state),
         "clients": clients,
         "recent_jobs": jobs,
+        "semantic_spine": semantic_spine_overview(state),
     })
 }

@@ -92,6 +92,17 @@ pub fn render_skill_md(
     body.push_str(&format!("# {slug}\n\n"));
     body.push_str("## When to use\n\n");
     body.push_str(&format!("When a task matches: {}\n\n", one_line(task_signature, 160)));
+    body.push_str("## Preconditions\n\n");
+    body.push_str("- The task matches the signature above and the workspace is writable.\n");
+    if tools.is_empty() {
+        body.push_str("- No specific tools are required.\n");
+    } else {
+        body.push_str(&format!(
+            "- Required tools are available: {}.\n",
+            tools.join(", ")
+        ));
+    }
+    body.push('\n');
     body.push_str("## Steps\n\n");
     if strategies.is_empty() {
         body.push_str("- Follow the recorded successful workflow.\n");
@@ -108,6 +119,9 @@ pub fn render_skill_md(
             body.push_str(&format!("- {tool}\n"));
         }
     }
+    body.push_str("## Fallback / Escalation\n\n");
+    body.push_str("- If a required tool is missing or a step fails repeatedly, stop and capture the failure evidence.\n");
+    body.push_str("- Escalate to a human reviewer rather than forcing the workflow.\n");
     body.push_str(&format!(
         "\n## Evidence\n\n- {successes} successful trace(s), {failures} failed trace(s)\n"
     ));
@@ -174,5 +188,22 @@ mod tests {
     fn slug_is_ascii_and_auto_prefixed() {
         assert_eq!(skill_slug("Fix the bug"), "auto-fix-the-bug");
         assert!(skill_slug("오류 고치기").starts_with("auto-task-"));
+    }
+
+    #[test]
+    fn rendered_skill_has_preconditions_and_fallback_sections() {
+        let md = render_skill_md(
+            "auto-fix-bug",
+            "Fix the bug",
+            "Fix the bug",
+            &["Use the test-first workflow".into()],
+            &["bash".into()],
+            3,
+            1,
+        );
+        assert!(md.contains("## Preconditions"));
+        assert!(md.contains("Required tools are available: bash."));
+        assert!(md.contains("## Fallback / Escalation"));
+        assert!(md.contains("## Evidence"));
     }
 }

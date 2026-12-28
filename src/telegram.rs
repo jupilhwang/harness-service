@@ -7,15 +7,16 @@ use crate::engine;
 use crate::gateway::CreateExecutionRequest;
 use crate::state::AppState;
 
-const HELP: &str = "harness-service bot commands:\n\
+const HELP: &str = "@OpenCodeJhwangBot commands:\n\
+plain text — OpenCode Go deepseek-v4.1-flash와 대화 (세션 유지·실시간 응답)\n\
+/new — 현재 chat의 OpenCode 세션 초기화\n\
+/cancel <job_id> — 실행 중인 job 취소\n\
 /status — service status\n\
 /reviews — pending reviews\n\
-/improve [apply] — dry-run or apply promotions\n\
 /approve <job_id> / /reject <job_id> — approve or reject waiting job\n\
-/cancel <job_id> — cancel job\n\
-/exec [executor] <prompt> — run with llm|opencode|claude|compute-use\n\
-/exec <executor> <workspace> :: <prompt> — run in workspace\n\
-plain text — run with default executor";
+/exec llm <prompt> — llm executor로 실행\n\
+/exec opencode <workspace> :: <prompt> — 특정 workspace에서 OpenCode 실행\n\
+/improve [apply] — dry-run or apply promotions";
 
 pub fn spawn_poller(state: Arc<AppState>) {
     let Some(telegram) = state.telegram.clone() else {
@@ -50,7 +51,11 @@ pub fn spawn_poller(state: Arc<AppState>) {
                         let Some(text) = message.get("text").and_then(Value::as_str) else {
                             continue;
                         };
-                        let reply = handle_message(&state, chat_id, text).await;
+                        let update_id = update
+                            .get("update_id")
+                            .and_then(Value::as_i64)
+                            .unwrap_or(0);
+                        let reply = handle_message(&state, chat_id, text, update_id).await;
                         if let Err(err) = telegram.send_message(chat_id, &reply).await {
                             tracing::warn!("[telegram] send failed: {err}");
                         }
@@ -65,13 +70,19 @@ pub fn spawn_poller(state: Arc<AppState>) {
     });
 }
 
-async fn handle_message(state: &Arc<AppState>, chat_id: i64, text: &str) -> String {
+async fn handle_message(state: &Arc<AppState>, chat_id: i64, text: &str, update_id: i64) -> String {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return HELP.to_string();
     }
     if trimmed == "/start" || trimmed == "/help" {
         return HELP.to_string();
+    }
+    if trimmed == "/new" {
+        return match state.db.clear_telegram_sessions(chat_id) {
+            Ok(_) => "새 OpenCode 세션을 시작합니다. 다음 메시지부터 이전 대화 맥락 없이 실행합니다.".to_string(),
+            Err(err) => format!("session reset error: {err}"),
+        };
     }
     if trimmed == "/status" {
         return match engine::status(state) {
@@ -123,15 +134,57 @@ async fn handle_message(state: &Arc<AppState>, chat_id: i64, text: &str) -> Stri
     if prompt.trim().is_empty() {
         return "prompt is empty".to_string();
     }
+    // llm/claude/compute-use를 명시한 경우만 그대로 두고, 일반 프롬프트는 OpenCode ACP로 보낸다.
+    let explicit_other = matches!(
+        executor.as_deref(),
+        Some("llm" | "claude" | "compute-use")
+    );
+    let (executor, workspace, options) = if explicit_other {
+        (executor, workspace, serde_json::json!({}))
+    } else {
+        let ws = workspace.or_else(|| {
+            state
+                .config
+                .workspace_roots
+                .first()
+                .map(|p| p.to_string_lossy().to_string())
+        });
+        let Some(ws) = ws else {
+            return "opencode 실행에 workspace가 필요합니다. HARNESS_WORKSPACE_ROOTS를 설정하거나 /exec opencode <workspace> :: <prompt>를 사용하세요.".to_string();
+        };
+        let model = std::env::var("HARNESS_TELEGRAM_MODEL")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| crate::executors::DEFAULT_TELEGRAM_MODEL.to_string());
+        (
+            Some("opencode".to_string()),
+            Some(ws),
+            serde_json::json!({
+                "acp": true,
+                "stream": true,
+                "model": model,
+            }),
+        )
+    };
     let req = CreateExecutionRequest {
         prompt,
         executor,
         workspace,
-        idempotency_key: None,
+        idempotency_key: if update_id > 0 {
+            Some(format!("tg:{chat_id}:{update_id}"))
+        } else {
+            None
+        },
         requester: Some(format!("tg:{chat_id}")),
-        options: serde_json::json!({}),
+        options,
     };
     match state.gateway.submit(req).await {
+        Ok(job) if job.executor == "opencode" && job.status == "queued" => format!(
+            "▶️ Job {} 실행 시작 (model={}, workspace={}). 응답을 이 채팅에 실시간으로 보냅니다.",
+            job.id,
+            job.options.get("model").and_then(Value::as_str).unwrap_or("default"),
+            job.workspace.as_deref().unwrap_or("-"),
+        ),
         Ok(job) => format!(
             "Job {} created: executor={} status={}",
             job.id, job.executor, job.status

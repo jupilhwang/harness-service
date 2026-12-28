@@ -26,6 +26,7 @@ pub fn build_state(config: Config, openkb: Arc<dyn OpenKb>) -> Result<Arc<AppSta
         config.clone(),
         db.clone(),
         telegram.clone(),
+        openkb.clone(),
     ));
     Ok(Arc::new(AppState {
         config,

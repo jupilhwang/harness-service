@@ -1,12 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import {
   HarnessServiceClient,
   configured,
+  getServiceClient,
   correctionEvent,
   normalizeTaskSignature,
   optionsFromEnv,
@@ -135,4 +136,23 @@ test("clamps oversized event text and stamps workspace", async () => {
   assert.equal(event.content.length, 4000);
   assert.equal(event.error.length, 4000);
   assert.ok(event.workspace);
+});
+
+test("getServiceClient activates via flag file or HARNESS_SERVICE_URL", () => {
+  const dir = mkdtempSync(join(tmpdir(), "harness-flag-test-"));
+  const homeEnv = { HOME: dir };
+  assert.equal(getServiceClient(homeEnv), null);
+
+  const flagDir = join(dir, ".config", "harness-service");
+  mkdirSync(flagDir, { recursive: true });
+  writeFileSync(join(flagDir, "enabled"), "");
+  const byFlag = getServiceClient(homeEnv);
+  assert.ok(byFlag);
+  assert.equal((byFlag as any).baseUrl, "http://127.0.0.1:7788");
+
+  const byEnv = getServiceClient({
+    HARNESS_SERVICE_URL: "http://127.0.0.1:9999",
+  });
+  assert.ok(byEnv);
+  assert.equal((byEnv as any).baseUrl, "http://127.0.0.1:9999");
 });

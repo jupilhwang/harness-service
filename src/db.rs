@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -221,8 +222,173 @@ impl Db {
                 created_at TEXT NOT NULL,
                 sent_at TEXT
             );
+            CREATE TABLE IF NOT EXISTS evidence (
+                kind TEXT NOT NULL,
+                key TEXT NOT NULL,
+                label TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (kind, key, label)
+            );
+            CREATE TABLE IF NOT EXISTS promotion_baselines (
+                label TEXT PRIMARY KEY,
+                failures INTEGER NOT NULL DEFAULT 0,
+                successes INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS execution_feedback (
+                job_id TEXT PRIMARY KEY,
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS telegram_sessions (
+                chat_id INTEGER NOT NULL,
+                workspace TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                generation INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (chat_id, workspace)
+            );
             "#,
+        )?;
+        let _ = conn.execute(
+            "ALTER TABLE telegram_sessions ADD COLUMN generation INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        Ok(())
+    }
+
+    pub fn add_evidence(
+        &self,
+        kind: &str,
+        key: &str,
+        label: &str,
+    ) -> rusqlite::Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR IGNORE INTO evidence (kind, key, label, created_at) VALUES (?1, ?2, ?3, ?4)",
+            params![kind, key, label, now_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    pub fn evidence_labels(
+        &self,
+        kind: &str,
+        key: &str,
+        limit: usize,
+    ) -> rusqlite::Result<Vec<String>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT label FROM evidence WHERE kind = ?1 AND key = ?2 ORDER BY rowid DESC LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(params![kind, key, limit as i64], |r| r.get(0))?;
+        rows.collect()
+    }
+
+    pub fn evidence_stats(&self) -> rusqlite::Result<BTreeMap<String, usize>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT kind, COUNT(*) FROM evidence GROUP BY kind")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+        let mut map = BTreeMap::new();
+        for row in rows {
+            let (kind, count) = row?;
+            map.insert(kind, count as usize);
+        }
+        Ok(map)
+    }
+
+    pub fn upsert_baseline(
+        &self,
+        label: &str,
+        failures: usize,
+        successes: usize,
+    ) -> rusqlite::Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO promotion_baselines (label, failures, successes, created_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(label) DO UPDATE SET
+               failures = excluded.failures,
+               successes = excluded.successes,
+               created_at = excluded.created_at",
+            params![label, failures as i64, successes as i64, now_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    pub fn ensure_baseline(
+        &self,
+        label: &str,
+        failures: usize,
+        successes: usize,
+    ) -> rusqlite::Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR IGNORE INTO promotion_baselines (label, failures, successes, created_at) VALUES (?1, ?2, ?3, ?4)",
+            params![label, failures as i64, successes as i64, now_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_promotion_key(&self, label: &str, key: &str) -> rusqlite::Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE promotions SET key = ?2 WHERE label = ?1",
+            params![label, key],
+        )?;
+        Ok(())
+    }
+
+    pub fn claim_execution_feedback(&self, job_id: &str) -> rusqlite::Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let changed = conn.execute(
+            "INSERT OR IGNORE INTO execution_feedback (job_id, created_at) VALUES (?1, ?2)",
+            params![job_id, now_rfc3339()],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn get_baseline(&self, label: &str) -> rusqlite::Result<Option<(usize, usize)>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT failures, successes FROM promotion_baselines WHERE label = ?1",
+            params![label],
+            |r| Ok((r.get::<_, i64>(0)? as usize, r.get::<_, i64>(1)? as usize)),
         )
+        .optional()
+    }
+
+    pub fn counter(&self, kind: &str, key: &str) -> rusqlite::Result<Option<Counter>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT kind, key, tool, target, error, successes, failures, updated_at
+             FROM counters WHERE kind = ?1 AND key = ?2",
+            params![kind, key],
+            |r| {
+                Ok(Counter {
+                    kind: r.get(0)?,
+                    key: r.get(1)?,
+                    tool: r.get(2)?,
+                    target: r.get(3)?,
+                    error: r.get(4)?,
+                    successes: r.get::<_, i64>(5)? as usize,
+                    failures: r.get::<_, i64>(6)? as usize,
+                    updated_at: r.get(7)?,
+                })
+            },
+        )
+        .optional()
+    }
+
+    pub fn promotions_by_kind(&self) -> rusqlite::Result<BTreeMap<String, usize>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT kind, COUNT(*) FROM promotions GROUP BY kind")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+        let mut map = BTreeMap::new();
+        for row in rows {
+            let (kind, count) = row?;
+            map.insert(kind, count as usize);
+        }
+        Ok(map)
     }
 
     pub fn insert_event(
@@ -715,6 +881,58 @@ impl Db {
             params![status, id],
         )?;
         Ok(())
+    }
+
+    pub fn get_telegram_session(
+        &self,
+        chat_id: i64,
+        workspace: &str,
+    ) -> rusqlite::Result<Option<String>> {
+        let (sid, _) = self.get_telegram_session_state(chat_id, workspace)?;
+        Ok(sid)
+    }
+
+    pub fn get_telegram_session_state(
+        &self,
+        chat_id: i64,
+        workspace: &str,
+    ) -> rusqlite::Result<(Option<String>, i64)> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT session_id, generation FROM telegram_sessions WHERE chat_id = ?1 AND workspace = ?2",
+            params![chat_id, workspace],
+            |r| {
+                let sid: String = r.get(0)?;
+                let generation: i64 = r.get(1)?;
+                Ok((if sid.is_empty() { None } else { Some(sid) }, generation))
+            },
+        )
+        .optional()
+        .map(|row| row.unwrap_or((None, 0)))
+    }
+
+    pub fn set_telegram_session(
+        &self,
+        chat_id: i64,
+        workspace: &str,
+        session_id: &str,
+        generation: i64,
+    ) -> rusqlite::Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO telegram_sessions (chat_id, workspace, session_id, updated_at, generation) VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(chat_id, workspace) DO UPDATE SET session_id = excluded.session_id, updated_at = excluded.updated_at WHERE telegram_sessions.generation = excluded.generation",
+            params![chat_id, workspace, session_id, now_rfc3339(), generation],
+        )?;
+        Ok(())
+    }
+
+    pub fn clear_telegram_sessions(&self, chat_id: i64) -> rusqlite::Result<usize> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE telegram_sessions SET session_id = '', generation = generation + 1, updated_at = ?2 WHERE chat_id = ?1",
+            params![chat_id, now_rfc3339()],
+        )
     }
 
     pub fn add_job_log(&self, job_id: &str, stream: &str, line: &str) -> rusqlite::Result<()> {

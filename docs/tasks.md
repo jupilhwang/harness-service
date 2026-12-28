@@ -7,16 +7,16 @@
 - [x] Phase 1: 이벤트 수신/정규화, openkb CLI adapter, 정책/승격 엔진, artifact writer, 리뷰 큐
   - 검증: `cargo test` (`tests/phase1.rs`, `tests/retry.rs`, `tests/openkb_e2e.rs`)
 - [x] Phase 2: OpenCode adapter 클라이언트 + 로컬 버퍼/재시도 + 테스트 (`integrations/opencode/`)
-  - 남은 운영 작업: `HARNESS_SERVICE_URL` 설정 후 전역 plugin 활성화 및 legacy 경로 비활성화 (`docs/runbook.md`)
+  - 완료(2026-12-26): `~/.config/harness-service/enabled` 플래그로 전역 OpenCode hook 이벤트 전송 활성 상태 확인. 서비스 클라이언트 활성 중에는 embedded `MemoryClient.improve` fallback 미실행. `HARNESS_RECALL_INJECT=1` recall 주입 opt-in 검증 완료(2026-12-29, `docs/runbook.md`)
 - [x] Phase 3: CLI(`status`/`improve`/`review`/`doctor`), 스케줄러, Telegram bot(polling/승인/실행)
 - [x] Phase 4: 실행 게이트웨이(`POST /v1/executions`), `llm`/`opencode`/`claude`/`compute-use` executor, idempotency/취소/승인/타임아웃
 - [x] Phase 5: compute-use 컨테이너 격리, host_mounts/external_side_effects 승인 게이트, 네트워크 제한
 - [x] Phase 6: `docs/runbook.md`, `deploy/com.jhwang.harness-service.plist.example`, 롤백/백업 절차
 
-## 남은 운영 작업
+## 운영 점검 상태 (선택 작업만 남음)
 
-- launchd에 서비스 등록 및 기존 `com.openkb.improve` 중지 (`docs/runbook.md`)
-- OpenCode plugin에서 `HARNESS_SERVICE_URL` 활성화 후 병행 검증
+- 완료: launchd `com.jhwang.harness-service`와 `com.openkb.serve` 등록/실행 및 `com.openkb.improve` disabled 확인
+- 완료: OpenCode enabled 플래그 파일 경로 이벤트 전송 실시간 확인(`HARNESS_SERVICE_URL` 불필요). `HARNESS_RECALL_INJECT=1` recall 주입 opt-in 검증 완료(2026-12-29): `opencode run --standalone` 세션 export에서 `<openkb-context>` 주입(Reasoning Traces/Error Prevention Rules) 확인, 미설정 시 미주입 확인
 - 실제 LLM API 키/모델: 로컬 omlx `http://127.0.0.1:8001/v1` + `Qwen4-35B-A3B-UD-Q4_K_M` 설정, `llm` executor end-to-end 성공 확인 (`~/.config/harness-service/env`, 키는 파일 참조)
 - compute-use: Colima VM Docker runtime + `harness-compute:local` 이미지 설정, `compute-use` executor end-to-end 성공 확인 (`--network none` 격리). 실제 에이전트 이미지로 교체 필요
 
@@ -29,3 +29,36 @@
 - [x] 이벤트 크기 제한(클라이언트 4k/서비스 2k) 및 33MB 적체 큐 정리, stale state DB 카운터/이벤트 초기화
 - [x] 운영 대시보드 `/dashboard` + `/v1/overview` 추가 (service, openkb, Colima/docker, LLM, Telegram, thin clients, jobs/events)
 - [x] LLM executor 로컬 omlx 연동 검증, compute-use Colima VM 전환 및 실행 검증
+
+## 2026-12-25 — Phase 7 Semantic Spine (P0/P1/P2)
+
+- [x] recall 상한 정책: 하네스 경계 상한(`HARNESS_RECALL_MAX_CHARS=32000`, `BLOCK_CHARS=2000`, `BLOCKS=24`, `SECTION_BLOCKS=8`), 블록별/Packet 절단 메타데이터, openkb 쓰기 전 `MAX_MEMORY_CONTENT_CHARS=8000` 제한 + 회귀 테스트 3개/단위 테스트 1개
+- [x] code-review fix-all 및 최적화: settled rule review 중복/재작성/baseline reset 방지, contradiction-review outcome 격리 및 해결 시 baseline 갱신, auto-verify kind/counter 검증 + legacy skill key 해소, gateway 종료 피드백 openkb 장애 독립 카운터 반영·job 단위 멱등성(`execution_feedback`), recall cap move 기반 최적화·traverse 병렬화·`harness_context` 중복 제거, MemoryOpenKb archived recall 제외, 테스트 3개 추가
+
+- [x] P0-1 openkb `related_to` 쓰기 + `memory traverse` + `harness_traverse`
+- [x] P0-2 ContextPacket (`links`, `context`, `entities`, `packet`)
+- [x] P0-3 `verify_by` 도래 항목 카운터 기반 자동 검증/refuted archive
+- [x] P1-4 최소 온톨로지 관계 레지스트리/검증
+- [x] P1-5 구조화된 SKILL.md + openkb SkillStore 경로 통합
+- [x] P1-6 실행 시작 recall 주입 + 종료 trace/error 자동 기록
+- [x] P2-7 엔티티 상태/모순 리뷰/레이어별 대시보드 지표
+- 검증: `cargo test`, `cargo build --release`, `node --test integrations/opencode/harness-service-client.test.ts`
+- 결과(2026-12-26): harness-service `cargo test` 전체 통과, `cargo build --release` 통과, 어댑터 테스트 6개 통과, openkb `cargo test` 전체(727개) 통과 및 release 빌드/설치 완료. 실제 openkb 격리 e2e에서 `related_to`/traverse/ContextPacket 확인.
+- 운영 반영(2026-12-26): state DB 백업 후 local launchd 재시작. 실서비스 `/health`, `/v1/overview.semantic_spine`, `/v1/recall`(top 5 `failure_fingerprints`/`failures`, `links`, `context`, `entities`, `packet`), `/mcp` `harness_traverse` 확인. 실서비스 점검에서 발견한 recall fingerprint 전체 나열과 overview `due_reviews` 불일치를 수정하고 회귀 테스트 추가.
+- 운영 참고(정리 완료, 2026-12-26): 기존 openkb `UserPref_softdeadline` block content 8,388,665자가 손상된 역슬래시 꼬리여서 `~/.cache/openkb/memory.sqlite`를 백업(`memory.sqlite.bak-pre-cleanup-20261226002810`) 후 원문 35자만 남기고 정리했다. recall 상한 정책 적용 후 live `/v1/recall`은 27,450 bytes(원본 112블록 중 24개 서빙, 88개 생략, `truncation.truncated=true`, `budget_exhausted=false`), `/v1/overview` 및 `/health` 정상. 전체 테스트: unit 14, api 11, cli 1, openkb_e2e 1, phase1 5, phase7 11, retry 1 통과, release 빌드 및 어댑터 테스트 6개 통과.
+- 코드 리뷰/최적화(2026-12-26): recall 상한 적용을 전체 payload clone에서 `mem::take` 기반 블록 이동으로 변경, 링크 조회 traverse를 `JoinSet` 병렬 실행(최대 10개), 중복 `harness_context` 응답 키 제거, `bounded_content` ASCII fast path 추가, 메모리 mock recall에서 archived 블록 제외(openkb 동작과 일치).
+
+## 2026-12-29 — Telegram OpenCode ACP 실시간 세션 연동
+
+- baseline_revision: `8d7df1b8a6697919c795151726a2733e87b26382` (작업 브랜치 `feat/telegram-opencode-session`, 기존 미커밋 변경 보존, 커밋하지 않음)
+- 완료(2026-12-29, 커밋 없음): `.env` `api_token`/`telegram_bot` 연결, plain text → opencode-go `deepseek-v4.1-flash` ACP 스트리밍, `(chat_id, workspace)` 세션 유지(`session/resume`), Telegram `editMessageText` 라이브 갱신, `/new` 초기화(generation 카운터로 실행 중 job의 stale 세션 덮어쓰기 방지), launchd env 반영 및 실서비스 검증.
+- 검증 결과: `cargo test` 전체 통과(기존 스위트 + `tests/telegram_acp.rs` fake ACP/mock Telegram 스트리밍·resume·allowlist 테스트, config dotenv 단위 테스트), `cargo build --release` 통과, adapter 테스트 7개 통과. `pdca-checker` 전용 서브에이전트는 이 환경에 없어 직접 테스트·실서비스 확인으로 대체.
+- 운영 반영: `~/.config/harness-service/env`에 `HARNESS_DOTENV`, `HARNESS_TELEGRAM_ALLOWLIST=124951486`, `HARNESS_TELEGRAM_CHAT_ID=124951486`, `HARNESS_WORKSPACE_ROOTS`, `HARNESS_JOB_TIMEOUT_SECS=1800` 설정(토큰은 env 파일에 미기재, repo `.env` chmod 600). launchd `com.jhwang.harness-service` 재시작 후 `/v1/overview.telegram` = `configured:true, polling:true, token_set:true, allowlist_count:1` 확인. 실 OpenCode ACP smoke job `job_1798472435501_1`(`opencode-go/deepseek-v4.1-flash`) 성공(`LIVE_ACP_OK`), Telegram chat `124951486`으로 스트리밍 전송 및 `telegram_sessions` 세션 ID 저장 확인.
+- 남은 확인: 실제 사용자 Telegram 클라이언트에서 봇으로 보낸 inbound 프롬프트 왕복(봇이 봇에게 메시지를 볼 수 없어 사용자 발신 확인 필요).
+- 완료(2026-12-29): `HARNESS_RECALL_INJECT=1` opt-in recall 주입 검증. `HARNESS_RECALL_INJECT=1 opencode run --standalone` 세션 export에서 서비스 recall(`session_start`+`before_task`, project 스코프)이 `<openkb-context>`로 첫 메시지에 주입됨(Reasoning Traces/Error Prevention Rules, 2,459자)을 확인했고, 미설정 세션은 주입 0건임을 확인.
+- 사용자 실발신 왕복 확인(2026-12-29): 사용자 Telegram chat `124951486`에서 보낸 `/task`, `/tasklist`, `/projects`, `1` 등이 동일 세션(`ses_d42b16d46ffeN7VTbh0my5I8Ej`)으로 처리·응답됨.
+- 후속 수정(2026-12-29, 커밋 없음):
+  - OpenCode 하네스가 붙이는 `<dcp-system-reminder>...</dcp-system-reminder>`와 줄 끝 `@<숫자>@` 태그를 `clean_agent_text`로 제거하고, progress 채널에는 정제된 전체 스냅샷을 보내 streamer가 스냅샷 교체 방식으로 갱신하도록 변경(`src/executors.rs`, `src/gateway.rs`).
+  - 서비스 재시작 시 중단된 `running` 및 대기 중인 `queued` Telegram(`requester`가 `tg:`) job을 자동 재실행하는 `Gateway::recover_unfinished_telegram_jobs`를 `serve` 시작 경로(`spawn_poller` 전)에 연결(`src/gateway.rs`, `src/main.rs`).
+  - 회귀 테스트(`tests/telegram_acp.rs` 노이즈 포함 스트림 정제 확인, 단위 테스트) 포함 `cargo test` 전체 및 `cargo build --release` 통과.
+  - 배포: 사용자 작업 `job_1798472677627_8` 실행 중 무단 kill을 피하려고 `running` job이 0개가 되는 시점에 launchd를 재시작하는 감시 스크립트를 띄움. 재시작 후 큐에 있던 Telegram job들은 신규 복구 로직이 자동 재개.

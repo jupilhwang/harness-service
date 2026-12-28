@@ -163,6 +163,20 @@ flowchart TB
 - 완료 기준: 임베디드 경로 없이 서비스 경유로 전체 루프가 동작하고 회귀 테스트가 통과한다.
 - 상태: runbook/배포 예시/이관 절차 작성 완료. 레거시 launchd/plugin 비활성화는 운영 시 `docs/runbook.md` 절차로 수행.
 
+### Phase 7 — Semantic Spine 강화 (P0/P1/P2)
+
+- **P0-1 그래프 쓰기/읽기**: `NewBlock.related_to`를 openkb CLI/MCP까지 연결하고, error-event→ErrorPattern(`evidenced_by`), reasoning-trace→SkillDraft(`derived_from`) 엣지를 기록한다. `openkb memory traverse`와 `harness_traverse` MCP 도구로 다중 홉 조회를 노출한다.
+- **P0-2 ContextPacket**: `engine::recall`이 openkb recall 결과에 1-hop 링크 확장(`links`), harness 실시간 상태(`context`: 실패 fingerprint, 활성 job, 최근 이벤트), 엔티티 요약(`entities`)과 `packet{truth, matters_now, next}`를 합쳐 반환한다.
+- **P0-3 자동 검증**: 승격 시 baseline 카운터를 기록하고, `verify_by` 도래 시 카운터 변화로 confirmed/refuted를 판정해 리뷰/outcome을 자동 갱신한다. refuted 규칙은 openkb에서 archive한다.
+- **P1-4 최소 온톨로지**: `src/ontology.rs`에 엔티티 종류와 관계 타입(`evidenced_by`, `derived_from`, `applies_to`, `prevents`, `supersedes`) 레지스트리/검증을 두고 엣지 생성에 적용한다.
+- **P1-5 스킬 평면 통합**: `SKILL.md`에 Preconditions/Fallback/Escalation 구조를 추가하고, openkb SkillStore가 `OPENKB_SKILLS_DIR`(기본 `~/.agents/skills`)를 읽도록 맞춘다.
+- **P1-6 실행 피드백**: job 시작 시 `before_task` recall을 job log에 기록하고, 종료 시 reasoning-trace/실패 error-event와 카운터를 자동 기록한다.
+- **P2-7 상태/모순/대시보드**: 엔티티 수와 링크를 recall packet에 포함하고, 반복 실패가 durable 규칙과 충돌하면 contradiction review를 생성하며, `/v1/overview`에 레이어별 semantic_spine 지표를 추가한다.
+- **P0-4 recall 상한 정책**: 하네스 recall 경계에서 블록 수·섹션별 블록 수·블록 본문·전체 payload 상한을 적용한다. 기본값은 `HARNESS_RECALL_MAX_CHARS=32000`, `HARNESS_RECALL_MAX_BLOCK_CHARS=2000`, `HARNESS_RECALL_MAX_BLOCKS=24`, `HARNESS_RECALL_MAX_SECTION_BLOCKS=8`이며, 절단 블록에는 `truncated`/`original_chars`를, 응답에는 `truncation` 및 `packet.truth.recall_*` 메타데이터를 기록한다. openkb 쓰기 전에도 `MAX_MEMORY_CONTENT_CHARS=8000`으로 본문을 제한한다.
+- **리뷰/최적화 수정(2026-12-26)**: 검증된 rule은 반복 improve에서 재작성·outcome 초기화·review 중복 생성을 하지 않고 baseline은 최초 생성 시에만 유지하며, 실패가 늘면 `contradiction` review만 dedupe 생성한다. `contradiction` review 해결은 promotion/openkb outcome을 바꾸지 않고 baseline만 갱신한다. `auto_verify_due`는 promotion.kind와 review.kind가 일치하는 항목만 처리하고 counter가 없으면 refute하지 않고 skip하며, legacy skill slug key는 task signature로 해소·이관한다. `record_execution`은 `execution_feedback` job dedupe 테이블로 1회만 집계하고 openkb outage와 무관하게 로컬 trace/error counter를 즉시 갱신한다(성공 시에만 openkb/evidence 기록). recall cap은 openkb Value move 기반으로 복제 없이 적용하고, recall traverse 최대 10개를 병렬 실행하며 중복 `harness_context` 키를 제거했다.
+- 검증: `cargo test`, `cargo build --release`, `node --test integrations/opencode/harness-service-client.test.ts`.
+- 상태(2026-12-26): P0/P1/P2 구현 및 전체 회귀/격리 openkb e2e 검증 완료. local launchd에 배포하고 실서비스 엔드포인트(`/v1/overview`, `/v1/recall`, `/mcp` `harness_traverse`)를 확인했으며, live 점검에서 발견한 recall 컨텍스트 폭주(상위 5개로 제한)와 overview due_reviews 불일치를 수정했다. 기존 8.4MB `UserPref_softdeadline` block은 백업 후 손상된 꼬리(역슬래시 반복)를 제거하고 원문 35자만 보존해 정리했으며, recall 상한 정책(P0-4)까지 적용해 live `/v1/recall` 응답을 27,450 bytes(블록 24개 서빙, 88개 생략, `truncation` 메타데이터 포함)로 축소했다.
+
 ## 기술 결정
 
 ### 확정
@@ -192,3 +206,13 @@ flowchart TB
 - 같은 이벤트 재전송, 같은 규칙/스킬 재생성 시 중복 블록·파일 변경이 없어야 한다.
 - `~/.agents`의 기존 내용과 관리 마커 밖 내용이 보존되는지 검증한다.
 - openkb 장애 시 서비스 상태가 손상되지 않고 재시도 가능해야 한다.
+
+## Telegram OpenCode ACP 실시간 세션 연동 (2026-12-29)
+
+목표: `@OpenCodeJhwangBot`으로 들어온 프롬프트를 OpenCode Go `deepseek-v4.1-flash`(canonical `deepseek/deepseek-v4.1-flash-1214`)로 실행하고, 채팅별 OpenCode 세션을 이어가며, 응답을 Telegram 메시지 실시간 편집으로 스트리밍한다.
+
+- 자격 증명/허용 범위: `.env`의 `telegram_bot`(봇 핸들)과 `api_token`(BotFather 토큰)을 사용한다. `Config::from_env`는 `HARNESS_TELEGRAM_TOKEN` 미설정 시 `telegram_bot`이 있는 `.env`의 `api_token`을 Telegram 토큰으로 읽으며, `HARNESS_DOTENV` 경로로 `.env` 위치를 지정할 수 있다. allowlist·chat_id·workspace_roots는 launchd env 파일에 설정한다(토큰은 env 파일에 중복 기재하지 않음).
+- 라우팅: Telegram plain text와 `/exec`(`llm`·`claude`·`compute-use` 명시 제외)는 기본 workspace(`workspace_roots[0]` 또는 `/exec` 지정 workspace)에서 `opencode` ACP 모드(`options.acp=true`, `stream=true`, `model` 기본 `opencode-go/deepseek-v4.1-flash`, `HARNESS_TELEGRAM_MODEL`로 재정의)로 실행한다. `/new`는 해당 chat의 저장된 OpenCode 세션을 초기화한다. Telegram `update_id`를 `idempotency_key`로 사용해 폴링 재수신 중복 실행을 막는다.
+- 세션/스트리밍: `options.acp=true`인 OpenCode job은 `opencode acp` stdio JSON-RPC(`initialize` → `session/resume` 또는 `session/new` → `session/set_config_option(model)` → `session/prompt`)를 사용한다. `agent_message_chunk`를 누적해 unbounded progress channel로 보내고, gateway streamer task가 1.2초 간격으로 `editMessageText`(필요 시 신규 `sendMessage`)로 라이브 갱신한다. 권한 요청(`session/request_permission`)은 allow 계열 옵션을 선택해 자동 응답하고, 세션 cwd/workspace allowlist와 chat allowlist를 강제한다. 완료된 `sessionId`는 `telegram_sessions` 테이블에 `(chat_id, workspace)` 단위로 저장해 다음 프롬프트의 `session/resume`에 사용한다.
+- 안전/중복 방지: 같은 Telegram chat의 job은 per-chat mutex로 직렬 실행한다. 스트리밍 최종 텍스트가 Telegram에 이미 반영된 성공 job은 종료 알림 중복 전송만 생략하며 알림 row는 기록한다. 비ACP `/v1/executions` OpenCode 호출은 기존 `opencode run <prompt>` 동작을 유지한다.
+- 검증: `.env` 파서/세션 매핑 단위 테스트, fake ACP stdio 스크립트와 mock Telegram HTTP API를 이용한 실시간 스트리밍·모델 설정·세션 이어가기·allowlist·중복 방지 회귀 테스트, 전체 `cargo test`/`cargo build --release`/adapter 테스트 후 launchd 재시작 및 실제 `@OpenCodeJhwangBot` 왕복 확인.

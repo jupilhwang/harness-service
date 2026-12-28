@@ -33,6 +33,10 @@ fn cfg(dir: &std::path::Path) -> Config {
         min_skills: 3,
         auto_improve: false,
         scheduler_interval_secs: 0,
+        recall_max_chars: 32000,
+        recall_max_block_chars: 2000,
+        recall_max_blocks: 24,
+        recall_max_section_blocks: 8,
     }
 }
 

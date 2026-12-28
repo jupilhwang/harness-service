@@ -1,44 +1,45 @@
-# OpenCode adapter
+# OpenCode adapter client
 
-`harness-service-client.ts` is the thin client for OpenCode (and other hook-based clients).
+Thin TypeScript client used by OpenCode hooks to talk to `harness-service` over loopback HTTP.
 
-- Disabled by default: only active when `HARNESS_SERVICE_URL` is set.
-- `sendEvents()` posts `POST /v1/events`. On network/HTTP failure it buffers events to
-  `HARNESS_EVENT_BUFFER` (default `~/.cache/harness-service/event-queue.json`, max 1000)
-  and retries them idempotently on the next call/flush.
-- Mapping helpers: `toolErrorEvent`, `correctionEvent`, `sessionStartEvent`,
-  `toolCallEvent`, `sessionEndEvent`.
+`harness-service-client.ts` is a **client library**, not a standalone OpenCode plugin entrypoint. OpenCode slim hooks already integrate it via `getServiceClient()` (for example `plugins/lib/hooks/session/session-self-improve.ts` in `~/.config/opencode`). Do not register this file itself in `plugins`.
 
-## Wiring in hooks
+## Activation
+
+`getServiceClient()` returns a `HarnessServiceClient` when either is configured:
+
+1. Environment: `HARNESS_SERVICE_URL` (optional `HARNESS_API_TOKEN`).
+2. Flag file: `~/.config/harness-service/enabled` exists. It then defaults to `http://127.0.0.1:7788` and reads an optional bearer token from `~/.config/harness-service/token`.
+
+The flag file is checked on each call, so creating or removing it does not require restarting OpenCode. Override `HARNESS_SERVICE_URL` or `HARNESS_WORKSPACE_ROOTS` only when non-default behavior is needed.
+
+When `getServiceClient()` returns a client, the session self-improve hook sends events to harness-service and returns before its legacy `openkb memory improve` fallback. When no client is configured, that legacy fallback remains intact.
+
+Session-start recall injection in `session-recall` is separate and opt-in via `HARNESS_RECALL_INJECT=1` (off by default).
+
+## Library usage
 
 ```ts
-import {
-  HarnessServiceClient,
-  configured,
-  optionsFromEnv,
-  toolErrorEvent,
-} from "./harness-service-client.ts";
+import { getServiceClient, toolErrorEvent } from "./harness-service-client.ts";
 
-const client = configured() ? new HarnessServiceClient(optionsFromEnv()!) : null;
-
-// tool error hook
+const client = getServiceClient();
 if (client) {
   await client.sendEvents([
-    toolErrorEvent({ sessionId, tool, target, error }),
+    toolErrorEvent({
+      eventId: crypto.randomUUID(),
+      sessionId: "demo",
+      tool: "bash",
+      target: "npm test",
+      error: "exit 1",
+    }),
   ]);
 }
-
-// session start / tool call / session end
-// sessionStartEvent(sessionId, firstPrompt)
-// toolCallEvent(sessionId, tool, success, error)
-// sessionEndEvent(sessionId, costMs)
 ```
 
-Keep the legacy openkb embedded path while `HARNESS_SERVICE_URL` is unset; after
-parallel verification, remove the direct `memory improve` calls.
+`sendEvents` writes to `HARNESS_EVENT_BUFFER` (default `~/.cache/harness-service/event-queue.json`) when the service is unavailable and flushes on the next call.
 
-## Test
+## Verification
 
-```bash
+```sh
 node --test integrations/opencode/harness-service-client.test.ts
 ```
