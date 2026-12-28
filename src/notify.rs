@@ -91,6 +91,119 @@ impl TelegramClient {
         }
     }
 
+    pub async fn send_rich_message(
+        &self,
+        chat_id: i64,
+        markdown: &str,
+        reply_markup: Option<Value>,
+    ) -> Result<(), String> {
+        let chunks = split_chunks(markdown, 32_000);
+        let last = chunks.len() - 1;
+        for (i, chunk) in chunks.iter().enumerate() {
+            let mut payload = serde_json::json!({
+                "chat_id": chat_id,
+                "rich_message": { "markdown": chunk },
+            });
+            if i == last {
+                if let Some(markup) = reply_markup.clone() {
+                    payload["reply_markup"] = markup;
+                }
+            }
+            self.post_json("sendRichMessage", payload).await?;
+        }
+        Ok(())
+    }
+
+    pub async fn edit_rich_message(
+        &self,
+        chat_id: i64,
+        message_id: i64,
+        markdown: &str,
+        reply_markup: Option<Value>,
+    ) -> Result<(), String> {
+        let mut payload = serde_json::json!({
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "rich_message": { "markdown": markdown },
+        });
+        if let Some(markup) = reply_markup {
+            payload["reply_markup"] = markup;
+        }
+        match self.post_json("editMessageText", payload).await {
+            Ok(_) => Ok(()),
+            Err(e) if e.contains("message is not modified") => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub async fn send_rich_message_draft(
+        &self,
+        chat_id: i64,
+        draft_id: i64,
+        markdown: &str,
+        can_stop: bool,
+    ) -> Result<(), String> {
+        self.post_json(
+            "sendRichMessageDraft",
+            serde_json::json!({
+                "chat_id": chat_id,
+                "draft_id": draft_id,
+                "rich_message": { "markdown": markdown },
+                "can_stop": can_stop,
+            }),
+        )
+        .await
+        .map(|_| ())
+    }
+
+    pub async fn send_message_draft(
+        &self,
+        chat_id: i64,
+        draft_id: i64,
+        text: &str,
+        can_stop: bool,
+    ) -> Result<(), String> {
+        self.post_json(
+            "sendMessageDraft",
+            serde_json::json!({
+                "chat_id": chat_id,
+                "draft_id": draft_id,
+                "text": text,
+                "can_stop": can_stop,
+            }),
+        )
+        .await
+        .map(|_| ())
+    }
+
+    pub async fn answer_callback_query(
+        &self,
+        callback_query_id: &str,
+        text: &str,
+    ) -> Result<(), String> {
+        self.post_json(
+            "answerCallbackQuery",
+            serde_json::json!({
+                "callback_query_id": callback_query_id,
+                "text": truncate(text, 200),
+            }),
+        )
+        .await
+        .map(|_| ())
+    }
+
+    pub async fn set_my_commands(&self, commands: &[(&str, &str)]) -> Result<(), String> {
+        let list: Vec<Value> = commands
+            .iter()
+            .map(|(command, description)| {
+                serde_json::json!({ "command": command, "description": description })
+            })
+            .collect();
+        self.post_json("setMyCommands", serde_json::json!({ "commands": list }))
+            .await
+            .map(|_| ())
+    }
+
     pub async fn get_updates(&self, offset: i64, timeout_secs: u64) -> Result<Vec<Value>, String> {
         let resp = self
             .http
@@ -138,6 +251,15 @@ pub fn truncate(s: &str, max: usize) -> String {
         t.push('…');
     }
     t
+}
+
+pub fn job_action_markup(job_id: &str) -> Value {
+    serde_json::json!({
+        "inline_keyboard": [[
+            { "text": "🆕 새 세션", "callback_data": "new_session" },
+            { "text": "⏹ 중지", "callback_data": format!("cancel:{job_id}") },
+        ]]
+    })
 }
 
 pub fn parse_tg_requester(requester: Option<&str>) -> Option<i64> {

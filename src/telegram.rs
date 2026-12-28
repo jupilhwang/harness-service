@@ -16,7 +16,19 @@ plain text — OpenCode Go deepseek-v4.1-flash와 대화 (세션 유지·실시�
 /approve <job_id> / /reject <job_id> — approve or reject waiting job\n\
 /exec llm <prompt> — llm executor로 실행\n\
 /exec opencode <workspace> :: <prompt> — 특정 workspace에서 OpenCode 실행\n\
-/improve [apply] — dry-run or apply promotions";
+/improve [apply] — dry-run or apply promotions\n최종 응답 하단 버튼 — 새 세션 / 중지";
+
+const BOT_COMMANDS: &[(&str, &str)] = &[
+    ("new", "현재 OpenCode 세션 초기화"),
+    ("status", "서비스 상태"),
+    ("reviews", "대기 중 리뷰"),
+    ("improve", "승격 실행 (apply 옵션)"),
+    ("exec", "executor/workspace 지정 실행"),
+    ("cancel", "실행 중 job 취소"),
+    ("approve", "대기 job 승인"),
+    ("reject", "대기 job 거부"),
+    ("help", "명령어 도움말"),
+];
 
 pub fn spawn_poller(state: Arc<AppState>) {
     let Some(telegram) = state.telegram.clone() else {
@@ -29,6 +41,9 @@ pub fn spawn_poller(state: Arc<AppState>) {
         return;
     }
     tokio::spawn(async move {
+        if let Err(err) = telegram.set_my_commands(BOT_COMMANDS).await {
+            tracing::warn!("[telegram] setMyCommands failed: {err}");
+        }
         let mut offset: i64 = 0;
         tracing::info!("[telegram] polling started");
         loop {
@@ -37,6 +52,59 @@ pub fn spawn_poller(state: Arc<AppState>) {
                     for update in updates {
                         if let Some(update_id) = update.get("update_id").and_then(Value::as_i64) {
                             offset = offset.max(update_id + 1);
+                        }
+                        if let Some(cb) = update.get("callback_query") {
+                            let Some(chat_id) = cb
+                                .pointer("/message/chat/id")
+                                .and_then(Value::as_i64)
+                                .or_else(|| cb.pointer("/from/id").and_then(Value::as_i64))
+                            else {
+                                continue;
+                            };
+                            if !state.config.telegram_allowlist.contains(&chat_id) {
+                                tracing::warn!(
+                                    "[telegram] ignored callback from non-allowlisted chat {chat_id}"
+                                );
+                                continue;
+                            }
+                            let cb_id = cb.get("id").and_then(Value::as_str).unwrap_or("");
+                            let data = cb.get("data").and_then(Value::as_str).unwrap_or("");
+                            let reply = handle_callback(&state, chat_id, data).await;
+                            if let Err(err) = telegram.answer_callback_query(cb_id, &reply).await {
+                                tracing::warn!("[telegram] answerCallbackQuery failed: {err}");
+                            }
+                            continue;
+                        }
+                        if let Some(stop) = update.get("stopped_message_generation") {
+                            let Some(chat_id) =
+                                stop.pointer("/chat/id").and_then(Value::as_i64)
+                            else {
+                                continue;
+                            };
+                            if !state.config.telegram_allowlist.contains(&chat_id) {
+                                tracing::warn!(
+                                    "[telegram] ignored stop event from non-allowlisted chat {chat_id}"
+                                );
+                                continue;
+                            }
+                            if let Some(job_id) = latest_running_job_for_chat(&state, chat_id) {
+                                match state.gateway.cancel_job(&job_id) {
+                                    Ok(job) => {
+                                        tracing::info!(
+                                            "[telegram] generation stopped: {} ({})",
+                                            job.id,
+                                            job.status
+                                        );
+                                        let _ = telegram
+                                            .send_message(chat_id, "⏹ 생성을 중지했습니다.")
+                                            .await;
+                                    }
+                                    Err((_, msg)) => {
+                                        tracing::warn!("[telegram] stop cancel failed: {msg}")
+                                    }
+                                }
+                            }
+                            continue;
                         }
                         let Some(message) = update.get("message") else {
                             continue;
@@ -68,6 +136,35 @@ pub fn spawn_poller(state: Arc<AppState>) {
             }
         }
     });
+}
+
+async fn handle_callback(state: &Arc<AppState>, chat_id: i64, data: &str) -> String {
+    if data == "new_session" || data == "new" {
+        return match state.db.clear_telegram_sessions(chat_id) {
+            Ok(_) => "새 OpenCode 세션을 시작합니다.".to_string(),
+            Err(err) => format!("session reset error: {err}"),
+        };
+    }
+    if let Some(job_id) = data.strip_prefix("cancel:") {
+        return match state.gateway.cancel_job(job_id.trim()) {
+            Ok(job) => format!("Job {} cancelled ({})", job.id, job.status),
+            Err((_, msg)) => msg,
+        };
+    }
+    "unknown action".to_string()
+}
+
+fn latest_running_job_for_chat(state: &Arc<AppState>, chat_id: i64) -> Option<String> {
+    let requester = format!("tg:{chat_id}");
+    state
+        .db
+        .list_jobs(100)
+        .ok()?
+        .into_iter()
+        .find(|job| {
+            job.requester.as_deref() == Some(requester.as_str()) && job.status == "running"
+        })
+        .map(|job| job.id)
 }
 
 async fn handle_message(state: &Arc<AppState>, chat_id: i64, text: &str, update_id: i64) -> String {

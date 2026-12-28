@@ -15,7 +15,9 @@ use crate::executors::{
     compute_requires_approval, validate_workspace, ClaudeExecutor, ComputeUseExecutor, ExecContext,
     ExecOutcome, Executor, LlmExecutor, OpencodeExecutor,
 };
-use crate::notify::{notify_job_terminal, parse_tg_requester, TelegramClient};
+use crate::notify::{
+    job_action_markup, notify_job_terminal, parse_tg_requester, TelegramClient,
+};
 
 static CHAT_LOCKS: std::sync::OnceLock<std::sync::Mutex<HashMap<i64, Arc<tokio::sync::Mutex<()>>>>> =
     std::sync::OnceLock::new();
@@ -40,6 +42,39 @@ fn tail_chars(s: &str, max: usize) -> String {
     out
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum TgLiveMode {
+    RichDraft,
+    PlainDraft,
+    Edit,
+}
+
+fn draft_id_for_job(job_id: &str) -> i64 {
+    let mut hash: u64 = 1469598103934665603;
+    for byte in job_id.bytes() {
+        hash ^= byte as u64;
+        hash = hash.wrapping_mul(1099511628211);
+    }
+    ((hash & 0x7fff_ffff_ffff_ffff) as i64).max(1)
+}
+
+async fn update_plain_live(
+    tg: &TelegramClient,
+    chat_id: i64,
+    msg_id: &mut Option<i64>,
+    text: &str,
+) -> Result<(), String> {
+    match *msg_id {
+        Some(mid) => tg.edit_message(chat_id, mid, text).await,
+        None => tg
+            .send_message_id(chat_id, text)
+            .await
+            .map(|id| {
+                *msg_id = Some(id);
+            }),
+    }
+}
+
 fn spawn_telegram_streamer(
     db: Db,
     tg: Arc<TelegramClient>,
@@ -47,9 +82,11 @@ fn spawn_telegram_streamer(
     job_id: String,
     mut rx: tokio::sync::mpsc::UnboundedReceiver<String>,
 ) -> tokio::task::JoinHandle<bool> {
+    let draft_id = draft_id_for_job(&job_id);
     tokio::spawn(async move {
         let mut text = String::new();
         let mut msg_id: Option<i64> = None;
+        let mut live_mode = TgLiveMode::RichDraft;
         let mut last_flush = tokio::time::Instant::now() - Duration::from_secs(5);
         let mut last_logged_len = 0usize;
         let mut dirty = false;
@@ -74,12 +111,40 @@ fn spawn_telegram_streamer(
                 last_flush = tokio::time::Instant::now();
                 if !text.trim().is_empty() {
                     let preview = tail_chars(&text, 3600);
-                    let res = match msg_id {
-                        Some(mid) => tg.edit_message(chat_id, mid, &preview).await,
-                        None => tg
-                            .send_message_id(chat_id, &preview)
-                            .await
-                            .map(|id| { msg_id = Some(id); }),
+                    let res = match live_mode {
+                        TgLiveMode::RichDraft => {
+                            match tg
+                                .send_rich_message_draft(chat_id, draft_id, &preview, true)
+                                .await
+                            {
+                                Ok(()) => Ok(()),
+                                Err(err) => {
+                                    tracing::warn!(
+                                        "[telegram-stream] rich draft failed, falling back: {err}"
+                                    );
+                                    live_mode = TgLiveMode::PlainDraft;
+                                    tg.send_message_draft(chat_id, draft_id, &preview, true).await
+                                }
+                            }
+                        }
+                        TgLiveMode::PlainDraft => {
+                            match tg
+                                .send_message_draft(chat_id, draft_id, &preview, true)
+                                .await
+                            {
+                                Ok(()) => Ok(()),
+                                Err(err) => {
+                                    tracing::warn!(
+                                        "[telegram-stream] draft failed, falling back to message edits: {err}"
+                                    );
+                                    live_mode = TgLiveMode::Edit;
+                                    update_plain_live(&tg, chat_id, &mut msg_id, &preview).await
+                                }
+                            }
+                        }
+                        TgLiveMode::Edit => {
+                            update_plain_live(&tg, chat_id, &mut msg_id, &preview).await
+                        }
                     };
                     if let Err(err) = res {
                         tracing::warn!("[telegram-stream] live update failed: {err}");
@@ -95,25 +160,45 @@ fn spawn_telegram_streamer(
         if text.trim().is_empty() {
             return false;
         }
-        let chars: Vec<char> = text.chars().collect();
-        let first: String = chars.iter().take(3800).collect();
-        let mut ok = true;
-        let res = match msg_id {
-            Some(mid) => tg.edit_message(chat_id, mid, &first).await,
-            None => tg.send_message_id(chat_id, &first).await.map(|_| ()),
-        };
-        if let Err(err) = res {
-            tracing::warn!("[telegram-stream] final edit failed: {err}");
-            if tg.send_message(chat_id, &first).await.is_ok() {
-                ok = true;
-            } else {
-                ok = false;
-            }
+        if db
+            .get_job(&job_id)
+            .ok()
+            .flatten()
+            .map(|job| job.status == "cancelled")
+            .unwrap_or(false)
+        {
+            return false;
         }
-        if chars.len() > 3800 {
-            let rest: String = chars[3800..].iter().collect();
-            if let Err(err) = tg.send_message(chat_id, &rest).await {
-                tracing::warn!("[telegram-stream] overflow send failed: {err}");
+        let markup = job_action_markup(&job_id);
+        let mut ok = true;
+        if let Some(mid) = msg_id {
+            let res = if text.chars().count() <= 32_000 {
+                tg.edit_rich_message(chat_id, mid, &text, Some(markup.clone()))
+                    .await
+            } else {
+                Err("response exceeds rich message limit".to_string())
+            };
+            if let Err(err) = res {
+                tracing::warn!("[telegram-stream] final rich edit failed: {err}");
+                let chars: Vec<char> = text.chars().collect();
+                let first: String = chars.iter().take(3800).collect();
+                if let Err(err) = tg.edit_message(chat_id, mid, &first).await {
+                    tracing::warn!("[telegram-stream] final edit failed: {err}");
+                    if tg.send_message(chat_id, &first).await.is_err() {
+                        ok = false;
+                    }
+                }
+                if chars.len() > 3800 {
+                    let rest: String = chars[3800..].iter().collect();
+                    if let Err(err) = tg.send_message(chat_id, &rest).await {
+                        tracing::warn!("[telegram-stream] overflow send failed: {err}");
+                        ok = false;
+                    }
+                }
+            }
+        } else if let Err(err) = tg.send_rich_message(chat_id, &text, Some(markup)).await {
+            tracing::warn!("[telegram-stream] final rich send failed, falling back to plain: {err}");
+            if tg.send_message(chat_id, &text).await.is_err() {
                 ok = false;
             }
         }
@@ -365,12 +450,12 @@ impl Gateway {
                 return Err((409, format!("job '{id}' is already {}", job.status)));
             }
             "running" => {
-                if let Some(handle) = self.running.lock().unwrap().remove(id) {
-                    handle.abort();
-                }
                 self.db
                     .finish_job(id, "cancelled", None, Some("cancelled by request"), None)
                     .map_err(internal)?;
+                if let Some(handle) = self.running.lock().unwrap().remove(id) {
+                    handle.abort();
+                }
             }
             _ => {
                 self.db

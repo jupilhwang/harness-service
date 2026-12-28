@@ -125,15 +125,32 @@ struct TgMock {
     queue: Arc<Mutex<Vec<Value>>>,
     sent: Arc<Mutex<Vec<(i64, Value)>>>,
     edits: Arc<Mutex<Vec<Value>>>,
+    rich: Arc<Mutex<Vec<Value>>>,
+    drafts: Arc<Mutex<Vec<Value>>>,
+    callbacks: Arc<Mutex<Vec<Value>>>,
+    commands: Arc<Mutex<Vec<Value>>>,
 }
 
 async fn start_tg_mock() -> TgMock {
     let queue: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
     let sent: Arc<Mutex<Vec<(i64, Value)>>> = Arc::new(Mutex::new(Vec::new()));
     let edits: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let rich: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let drafts: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let callbacks: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let commands: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
     let counter = Arc::new(Mutex::new(100i64));
 
-    let (q2, s2, e2, c2) = (queue.clone(), sent.clone(), edits.clone(), counter.clone());
+    let (q2, s2, e2, r2, d2, cb2, cm2, c2) = (
+        queue.clone(),
+        sent.clone(),
+        edits.clone(),
+        rich.clone(),
+        drafts.clone(),
+        callbacks.clone(),
+        commands.clone(),
+        counter.clone(),
+    );
     let app = Router::new().route(
         "/botTESTTOKEN/{method}",
         any(move |Path(method): Path<String>, body: axum::body::Bytes| {
@@ -141,6 +158,10 @@ async fn start_tg_mock() -> TgMock {
             let q = q2.clone();
             let s = s2.clone();
             let e = e2.clone();
+            let r = r2.clone();
+            let d = d2.clone();
+            let cb = cb2.clone();
+            let cm = cm2.clone();
             let c = c2.clone();
             async move {
                 match method.as_str() {
@@ -157,9 +178,29 @@ async fn start_tg_mock() -> TgMock {
                         s.lock().unwrap().push((mid, body.clone()));
                         Json(json!({"ok": true, "result": {"message_id": mid, "chat": {"id": chat}}}))
                     }
+                    "sendRichMessage" => {
+                        let mut n = c.lock().unwrap();
+                        *n += 1;
+                        let mid = *n;
+                        let chat = body.get("chat_id").and_then(Value::as_i64).unwrap_or(0);
+                        r.lock().unwrap().push(body.clone());
+                        Json(json!({"ok": true, "result": {"message_id": mid, "chat": {"id": chat}}}))
+                    }
+                    "sendMessageDraft" | "sendRichMessageDraft" => {
+                        d.lock().unwrap().push(json!({"method": method, "body": body.clone()}));
+                        Json(json!({"ok": true, "result": true}))
+                    }
                     "editMessageText" => {
                         e.lock().unwrap().push(body.clone());
                         Json(json!({"ok": true, "result": {"message_id": body.get("message_id")}}))
+                    }
+                    "answerCallbackQuery" => {
+                        cb.lock().unwrap().push(body.clone());
+                        Json(json!({"ok": true, "result": true}))
+                    }
+                    "setMyCommands" => {
+                        cm.lock().unwrap().push(body.clone());
+                        Json(json!({"ok": true, "result": true}))
                     }
                     _ => Json(json!({"ok": true, "result": true})),
                 }
@@ -176,7 +217,18 @@ async fn start_tg_mock() -> TgMock {
         queue,
         sent,
         edits,
+        rich,
+        drafts,
+        callbacks,
+        commands,
     }
+}
+
+fn message_text(body: &Value) -> &str {
+    body.pointer("/rich_message/markdown")
+        .and_then(Value::as_str)
+        .or_else(|| body.get("text").and_then(Value::as_str))
+        .unwrap_or("")
 }
 
 async fn wait_until<F>(what: &str, mut f: F)
@@ -242,54 +294,72 @@ async fn telegram_prompt_streams_deepseek_session_and_resumes() {
         );
     }
 
-    // 최종 텍스트("Hello world")가 라이브 메시지 편집(또는 최초 전송)으로 반영될 때까지 대기
-    let mut delivered_clean = false;
-    for _ in 0..200 {
-        let edits = mock.edits.lock().unwrap();
-        let sent = mock.sent.lock().unwrap();
-        delivered_clean = edits.iter().any(|e| e.get("text").and_then(Value::as_str) == Some("Hello world"))
-            || sent.iter().any(|(_, b)| b.get("text").and_then(Value::as_str) == Some("Hello world"));
-        drop(edits);
-        drop(sent);
-        if delivered_clean {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    assert!(delivered_clean, "edits={:?} sent={:?}", mock.edits.lock().unwrap(), mock.sent.lock().unwrap());
-
-    let edits = mock.edits.lock().unwrap();
-    let sent = mock.sent.lock().unwrap();
-    let partial_edits = edits.iter().filter(|e| {
-        let t = e.get("text").and_then(Value::as_str).unwrap_or("");
-        t.contains("Hello") && !t.contains("world")
-    }).count();
-    let partial_sent = sent.iter().filter(|(_, b)| {
-        let t = b.get("text").and_then(Value::as_str).unwrap_or("");
-        t.starts_with("Hello") && !t.contains("world")
-    }).count();
-    assert!(
-        partial_edits + partial_sent > 0,
-        "expected partial live message before full response, got edits: {:?}, sent: {:?}",
-        edits,
-        sent
-    );
-    drop(edits);
-    drop(sent);
-    wait_until("clean final edit delivered", || {
-        let edits = mock.edits.lock().unwrap();
-        let sent = mock.sent.lock().unwrap();
-        let clean_ok = edits
-            .iter()
-            .any(|e| e.get("text").and_then(Value::as_str) == Some("Hello world"))
-            || sent.iter().any(|(_, b)| b.get("text").and_then(Value::as_str) == Some("Hello world"));
-        let any_noise = edits
-            .iter()
-            .filter(|e| e.get("text").and_then(Value::as_str).unwrap_or("").contains("world"))
-            .any(|e| e.get("text").and_then(Value::as_str).unwrap_or("").contains("dcp-system-reminder"));
-        clean_ok && !any_noise
+    wait_until("clean final rich message delivered", || {
+        let rich = mock.rich.lock().unwrap();
+        rich.iter().any(|b| message_text(b) == "Hello world")
     })
     .await;
+    let rich = mock.rich.lock().unwrap();
+    let final_msg = rich
+        .iter()
+        .find(|b| message_text(b) == "Hello world")
+        .expect("final rich message");
+    let buttons: Vec<String> = final_msg
+        .pointer("/reply_markup/inline_keyboard")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .flat_map(|row| row.as_array().cloned().unwrap_or_default())
+        .filter_map(|b| b.get("callback_data").and_then(Value::as_str).map(str::to_string))
+        .collect();
+    assert!(buttons.iter().any(|b| b == "new_session"), "buttons={buttons:?}");
+    assert!(buttons.iter().any(|b| b.starts_with("cancel:job_")), "buttons={buttons:?}");
+    drop(rich);
+
+    let drafts = mock.drafts.lock().unwrap();
+    let partial_drafts = drafts
+        .iter()
+        .filter(|d| {
+            let text = message_text(d.get("body").unwrap_or(&Value::Null));
+            text.contains("Hello") && !text.contains("world")
+        })
+        .count();
+    assert!(
+        partial_drafts > 0,
+        "expected partial live draft before full response, got drafts: {:?}",
+        *drafts
+    );
+    let edits = mock.edits.lock().unwrap();
+    let sent = mock.sent.lock().unwrap();
+    let any_noise = mock
+        .rich
+        .lock()
+        .unwrap()
+        .iter()
+        .chain(edits.iter())
+        .chain(sent.iter().map(|(_, b)| b))
+        .chain(drafts.iter().map(|d| d.get("body").unwrap_or(&Value::Null)))
+        .filter(|b| message_text(b).contains("world"))
+        .any(|b| message_text(b).contains("dcp-system-reminder"));
+    assert!(!any_noise, "noise leaked into delivered message");
+    drop(drafts);
+    drop(edits);
+    drop(sent);
+
+    wait_until("setMyCommands called", || !mock.commands.lock().unwrap().is_empty()).await;
+    let commands = mock.commands.lock().unwrap();
+    let names: Vec<String> = commands[0]
+        .pointer("/commands")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|c| c.get("command").and_then(Value::as_str).map(str::to_string))
+        .collect();
+    assert!(names.contains(&"new".to_string()), "commands={names:?}");
+    assert!(names.contains(&"exec".to_string()), "commands={names:?}");
+    drop(commands);
 
     let trace_lines: Vec<Value> = fs::read_to_string(&trace)
         .unwrap()
@@ -314,6 +384,28 @@ async fn telegram_prompt_streams_deepseek_session_and_resumes() {
     })
     .await;
     assert!(state.db.get_telegram_session(111, &ws.to_string_lossy()).unwrap() == Some("ses_fake_1".into()));
+
+    // 최종 메시지의 "새 세션" 콜백 버튼은 세션을 초기화하고 answerCallbackQuery로 응답한다.
+    mock.queue.lock().unwrap().push(json!({
+        "update_id": 1006,
+        "callback_query": {
+            "id": "cb-new-session",
+            "data": "new_session",
+            "message": {"chat": {"id": 111}}
+        }
+    }));
+    wait_until("callback new_session clears session", || {
+        state.db.get_telegram_session(111, &ws.to_string_lossy()).unwrap().is_none()
+    })
+    .await;
+    wait_until("callback answered", || {
+        mock.callbacks
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c.get("callback_query_id").and_then(Value::as_str) == Some("cb-new-session"))
+    })
+    .await;
 
     // 비허용 chat은 무시된다.
     mock.queue.lock().unwrap().push(json!({
@@ -346,4 +438,48 @@ async fn telegram_prompt_streams_deepseek_session_and_resumes() {
             .contains("ses_fake_2")
     })
     .await;
+    wait_until("after reset job succeeded", || {
+        state
+            .db
+            .list_jobs(50)
+            .unwrap()
+            .iter()
+            .any(|j| j.prompt == "after reset" && j.status == "succeeded")
+    })
+    .await;
+
+    // 드래프트 중지 버튼(stopped_message_generation)은 채팅의 실행 중 job을 취소한다.
+    mock.queue.lock().unwrap().push(json!({
+        "update_id": 1007,
+        "message": {"chat": {"id": 111}, "text": "cancel me"}
+    }));
+    wait_until("cancel job running", || {
+        state
+            .db
+            .list_jobs(50)
+            .unwrap()
+            .iter()
+            .any(|j| j.prompt == "cancel me" && j.status == "running")
+    })
+    .await;
+    let rich_before = mock.rich.lock().unwrap().len();
+    mock.queue.lock().unwrap().push(json!({
+        "update_id": 1008,
+        "stopped_message_generation": {"chat": {"id": 111}, "draft_id": 123}
+    }));
+    wait_until("stopped generation cancels job", || {
+        state
+            .db
+            .list_jobs(50)
+            .unwrap()
+            .iter()
+            .any(|j| j.prompt == "cancel me" && j.status == "cancelled")
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(1700)).await;
+    assert_eq!(
+        mock.rich.lock().unwrap().len(),
+        rich_before,
+        "cancelled job must not send a final rich message"
+    );
 }
