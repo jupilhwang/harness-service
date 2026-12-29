@@ -253,15 +253,6 @@ pub fn truncate(s: &str, max: usize) -> String {
     t
 }
 
-pub fn job_action_markup(job_id: &str) -> Value {
-    serde_json::json!({
-        "inline_keyboard": [[
-            { "text": "🆕 새 세션", "callback_data": "new_session" },
-            { "text": "⏹ 중지", "callback_data": format!("cancel:{job_id}") },
-        ]]
-    })
-}
-
 pub fn parse_tg_requester(requester: Option<&str>) -> Option<i64> {
     requester
         .and_then(|r| r.strip_prefix("tg:"))

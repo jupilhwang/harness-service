@@ -64,6 +64,6 @@
   - 배포: 사용자 작업 `job_1798472677627_8` 실행 중 무단 kill을 피하려고 `running` job이 0개가 되는 시점에 launchd를 재시작하는 감시 스크립트를 띄움. 재시작 후 큐에 있던 Telegram job들은 신규 복구 로직이 자동 재개.
 - Telegram Rich Message/버튼/명령 메뉴 구현(2026-12-29, 브랜치 `feat/telegram-rich-messages`):
   - `src/notify.rs`: `send_rich_message`, `edit_rich_message`, `send_rich_message_draft`, `send_message_draft`, `answer_callback_query`, `set_my_commands`, 인라인 버튼 마크업 추가.
-  - `src/gateway.rs`: 스트리머가 `sendRichMessageDraft` → `sendMessageDraft` → plain `editMessageText` 폴백으로 라이브 갱신하고, 완료 시 `sendRichMessage`로 Rich Markdown 확정 + `새 세션`/`중지` 버튼 부착. 취소된 job은 최종 메시지를 보내지 않음.
-  - `src/telegram.rs`: `callback_query`(`new_session`/`cancel:<job_id>`), `stopped_message_generation`(실행 중 job 취소), `setMyCommands` 등록.
+  - `src/gateway.rs`: 스트리머가 `sendRichMessageDraft` → `sendMessageDraft` → plain `editMessageText` 폴백으로 라이브 갱신하고, 완료 시 `sendRichMessage`로 Rich Markdown 확정(일반 응답 하단 버튼 없음). 취소된 job은 최종 메시지를 보내지 않음.
+  - `src/telegram.rs`: `callback_query`(`new_session`/`cancel:<job_id>`) 호환 처리, `stopped_message_generation`(실행 중 job 취소), `setMyCommands` 등록.
   - 검증: `cargo test` 전체 통과(mock Telegram에서 Rich 최종 메시지·드래프트 partial·버튼·콜백·중지 취소 확인), `cargo build --release` 통과.

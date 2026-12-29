@@ -304,17 +304,10 @@ async fn telegram_prompt_streams_deepseek_session_and_resumes() {
         .iter()
         .find(|b| message_text(b) == "Hello world")
         .expect("final rich message");
-    let buttons: Vec<String> = final_msg
-        .pointer("/reply_markup/inline_keyboard")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default()
-        .iter()
-        .flat_map(|row| row.as_array().cloned().unwrap_or_default())
-        .filter_map(|b| b.get("callback_data").and_then(Value::as_str).map(str::to_string))
-        .collect();
-    assert!(buttons.iter().any(|b| b == "new_session"), "buttons={buttons:?}");
-    assert!(buttons.iter().any(|b| b.starts_with("cancel:job_")), "buttons={buttons:?}");
+    assert!(
+        final_msg.get("reply_markup").is_none(),
+        "final message should not have bottom buttons"
+    );
     drop(rich);
 
     let drafts = mock.drafts.lock().unwrap();

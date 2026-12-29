@@ -67,8 +67,8 @@
    - 봇 토큰 테스트 시 `getUpdates` long polling과 병행해 외부 도구로 `getUpdates`를 호출하면 update가 분산되므로 운영 중 직접 `getUpdates` 호출을 피한다.
 4. 응답 스트리밍·서식:
    - 진행 중에는 `sendRichMessageDraft`(`rich_message.markdown`, `can_stop=true`)로 실시간 미리보기를 갱신하고, 실패 시 `sendMessageDraft` → plain `editMessageText` 순서로 폴백한다.
-   - 완료 시 `sendRichMessage`로 Markdown(제목·코드 하이라이트·표·`<details>` 등, 최대 32k 분할)을 확정하고 하단에 `새 세션`/`중지` 인라인 버튼(`callback_query`)을 붙인다. 실패 시 기존 plain 메시지로 폴백한다.
-   - `callback_query`의 `new_session`은 해당 chat 세션을 초기화하고, `cancel:<job_id>` 및 드래프트 중지 이벤트(`stopped_message_generation`)는 실행 중 job을 취소한다. 봇 명령은 `setMyCommands`로 등록한다.
+   - 완료 시 `sendRichMessage`로 Markdown(제목·코드 하이라이트·표·`<details>` 등, 최대 32k 분할)을 확정한다. 실패 시 기존 plain 메시지로 폴백한다.
+   - 일반 응답 하단에는 별도 인라인 버튼을 붙이지 않는다. `callback_query`(`new_session`/`cancel:<job_id>`)는 호환용으로 처리하고, 드래프트 중지 이벤트(`stopped_message_generation`)는 실행 중 job을 취소한다. 봇 명령은 `setMyCommands`로 등록한다.
 
 ## Executor 동작
 

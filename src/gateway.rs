@@ -15,9 +15,7 @@ use crate::executors::{
     compute_requires_approval, validate_workspace, ClaudeExecutor, ComputeUseExecutor, ExecContext,
     ExecOutcome, Executor, LlmExecutor, OpencodeExecutor,
 };
-use crate::notify::{
-    job_action_markup, notify_job_terminal, parse_tg_requester, TelegramClient,
-};
+use crate::notify::{notify_job_terminal, parse_tg_requester, TelegramClient};
 
 static CHAT_LOCKS: std::sync::OnceLock<std::sync::Mutex<HashMap<i64, Arc<tokio::sync::Mutex<()>>>>> =
     std::sync::OnceLock::new();
@@ -169,12 +167,10 @@ fn spawn_telegram_streamer(
         {
             return false;
         }
-        let markup = job_action_markup(&job_id);
         let mut ok = true;
         if let Some(mid) = msg_id {
             let res = if text.chars().count() <= 32_000 {
-                tg.edit_rich_message(chat_id, mid, &text, Some(markup.clone()))
-                    .await
+                tg.edit_rich_message(chat_id, mid, &text, None).await
             } else {
                 Err("response exceeds rich message limit".to_string())
             };
@@ -196,7 +192,7 @@ fn spawn_telegram_streamer(
                     }
                 }
             }
-        } else if let Err(err) = tg.send_rich_message(chat_id, &text, Some(markup)).await {
+        } else if let Err(err) = tg.send_rich_message(chat_id, &text, None).await {
             tracing::warn!("[telegram-stream] final rich send failed, falling back to plain: {err}");
             if tg.send_message(chat_id, &text).await.is_err() {
                 ok = false;

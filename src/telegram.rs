@@ -16,7 +16,7 @@ plain text — OpenCode Go deepseek-v4.1-flash와 대화 (세션 유지·실시�
 /approve <job_id> / /reject <job_id> — approve or reject waiting job\n\
 /exec llm <prompt> — llm executor로 실행\n\
 /exec opencode <workspace> :: <prompt> — 특정 workspace에서 OpenCode 실행\n\
-/improve [apply] — dry-run or apply promotions\n최종 응답 하단 버튼 — 새 세션 / 중지";
+/improve [apply] — dry-run or apply promotions";
 
 const BOT_COMMANDS: &[(&str, &str)] = &[
     ("new", "현재 OpenCode 세션 초기화"),
