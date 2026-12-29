@@ -67,3 +67,4 @@
   - `src/gateway.rs`: 스트리머가 `sendRichMessageDraft` → `sendMessageDraft` → plain `editMessageText` 폴백으로 라이브 갱신하고, 완료 시 `sendRichMessage`로 Rich Markdown 확정(일반 응답 하단 버튼 없음). 취소된 job은 최종 메시지를 보내지 않음.
   - `src/telegram.rs`: `callback_query`(`new_session`/`cancel:<job_id>`) 호환 처리, `stopped_message_generation`(실행 중 job 취소), `setMyCommands` 등록.
   - 검증: `cargo test` 전체 통과(mock Telegram에서 Rich 최종 메시지·드래프트 partial·버튼·콜백·중지 취소 확인), `cargo build --release` 통과.
+- reasoning effort 기본 high(2026-12-29): OpenCode 전역 build/plan agent를 `opencode-go/deepseek-v4.1-flash#high`로 설정하고, harness-service Telegram ACP는 `HARNESS_TELEGRAM_EFFORT`(기본 `high`)를 `session/set_config_option` `configId=effort`로 전달하도록 추가(`executors.rs`). `tests/telegram_acp.rs`에서 effort=high 설정 호출 확인.

@@ -18,6 +18,7 @@
 | `HARNESS_TELEGRAM_TOKEN` | 없음 | 봇 토큰. 설정 시 아웃바운드 polling 시작. 미설정 시 `HARNESS_DOTENV`의 `api_token` 사용 |
 | `HARNESS_DOTENV` | `./.env` | `telegram_bot`(봇 사용자명, `@` 유무 가능)와 `api_token`을 읽을 dotenv 파일 경로 |
 | `HARNESS_TELEGRAM_MODEL` | `opencode-go/deepseek-v4.1-flash` | Telegram ACP 세션 기본 모델 |
+| `HARNESS_TELEGRAM_EFFORT` | `high` | Telegram ACP reasoning effort (`low`/`high`/`max`/`default`) |
 | `HARNESS_TELEGRAM_ALLOWLIST` | 빈 값 | 허용 chat id 목록(쉼표 구분). 토큰만 있고 비어 있으면 polling 비활성 |
 | `HARNESS_TELEGRAM_CHAT_ID` | 없음 | 리뷰 만료/알림 기본 chat id |
 | `HARNESS_COMPUTE_RUNTIME` | `docker` | compute-use 컨테이너 런타임 |

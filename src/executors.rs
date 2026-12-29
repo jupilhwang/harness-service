@@ -214,6 +214,7 @@ pub struct OpencodeExecutor {
 }
 
 pub const DEFAULT_TELEGRAM_MODEL: &str = "opencode-go/deepseek-v4.1-flash";
+pub const DEFAULT_TELEGRAM_EFFORT: &str = "high";
 
 /// OpenCode ACP 스트림 끝에 붙는 하네스 리마인더/메시지 ID 꼬리표를 사용자 응답에서 제거한다.
 fn clean_agent_text(raw: &str) -> String {
@@ -477,6 +478,21 @@ async fn run_acp(config: &Config, cwd: &Path, ctx: &ExecContext) -> ExecOutcome 
                 .filter(|s| !s.trim().is_empty())
         })
         .unwrap_or_else(|| DEFAULT_TELEGRAM_MODEL.to_string());
+    let effort = ctx
+        .job
+        .options
+        .get("effort")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            std::env::var("HARNESS_TELEGRAM_EFFORT")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| DEFAULT_TELEGRAM_EFFORT.to_string());
     let prior_session = ctx
         .job
         .options
@@ -542,6 +558,19 @@ async fn run_acp(config: &Config, cwd: &Path, ctx: &ExecContext) -> ExecOutcome 
                 }),
             )
             .await?;
+        if effort != "default" {
+            if let Err(err) = client
+                .call(
+                    "session/set_config_option",
+                    serde_json::json!({
+                        "sessionId": session_id, "configId": "effort", "value": effort
+                    }),
+                )
+                .await
+            {
+                tracing::warn!("[acp] set effort '{}' failed: {err}", effort);
+            }
+        }
         let prompt_res = client
             .call(
                 "session/prompt",
