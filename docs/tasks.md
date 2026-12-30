@@ -116,3 +116,9 @@
 - [x] openkb HTTP auth/CORS
 - [x] TS event queue permissions
 - [x] verification + deploy
+
+## 2026-12-31 — Collector -> Scheduler -> openkb sync
+- Baseline: `10a7689`
+- [x] openkb /vfs/sync endpoint + in-memory reload
+- [x] harness scheduler collector refresh + sync
+- [x] tests/docs/deploy

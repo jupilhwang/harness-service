@@ -259,3 +259,10 @@ Added after comparing PathGuided/modulator's rule, harness, and research surface
 - OpenCode adapter event queue directory/lock/file use restrictive permissions (`0700`/`0600`) and atomic writes.
 - PostgreSQL read-only keyword check finding is obsolete: openkb runtime DB ingestion module was removed in `4883a7e`.
 
+## Collector -> Scheduler -> openkb sync (2026-12-31)
+
+- Harness collector resources (VFS) are refreshed by the scheduler (`maybe_refresh_upnote` interval) via `Collector::refresh_due` instead of the retired openkb `workspace --action refresh` CLI.
+- After refresh, and immediately after `/v1/collector/ingest`, `/v1/collector/refresh`, and approved note write-back, harness calls `POST /vfs/sync` on the openkb HTTP daemon.
+- openkb `/vfs/sync` updates document DB/FTS5/vector/graph stores and reloads in-memory documents + BM25 index, so newly collected docs become searchable without daemon restart.
+- Event/session memory already flows through `engine` -> `OpenKb` (`memory_set`/promotions/recording) and scheduler `run_improve`; VFS collection only feeds document indexing.
+

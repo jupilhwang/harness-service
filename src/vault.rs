@@ -13,7 +13,6 @@ use chrono::Utc;
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tokio::process::Command;
 
 use crate::config::Config;
 use crate::db::{Db, NoteDraft};
@@ -457,37 +456,30 @@ pub async fn maybe_refresh_upnote(state: &AppState) {
     if now - last < interval as i64 {
         return;
     }
-    let fut = Command::new(&state.config.openkb_bin)
-        .args(["workspace", "--action", "refresh", "--json"])
-        .kill_on_drop(true)
-        .output();
-    let result = match tokio::time::timeout(Duration::from_secs(120), fut).await {
-        Ok(Ok(out)) if out.status.success() => {
-            let _ = state.db.kv_set(
-                "upnote_refresh:last_error",
-                "",
-            );
-            let _ = state.db.kv_set(
-                "upnote_refresh:last_result",
-                String::from_utf8_lossy(&out.stdout).chars().take(400).collect::<String>().as_str(),
-            );
-            Ok(())
-        }
-        Ok(Ok(out)) => {
-            let msg = String::from_utf8_lossy(&out.stderr)
-                .chars()
-                .take(300)
-                .collect::<String>();
-            let _ = state.db.kv_set("upnote_refresh:last_error", &msg);
-            Err(msg)
-        }
-        Ok(Err(e)) => {
-            let msg = e.to_string();
-            let _ = state.db.kv_set("upnote_refresh:last_error", &msg);
-            Err(msg)
-        }
-        Err(_) => {
-            let msg = "refresh timed out".to_string();
+    let collector = crate::collector::Collector::from_config(&state.config);
+    let result = match collector.refresh_due(now).await {
+        Ok(refreshed) => match crate::collector::sync_to_openkb(&state.config).await {
+            Ok(indexed) => {
+                let _ = state.db.kv_set("upnote_refresh:last_error", "");
+                let _ = state.db.kv_set(
+                    "upnote_refresh:last_result",
+                    &format!("refreshed={} indexed={}", refreshed.len(), indexed),
+                );
+                tracing::info!(
+                    "[scheduler] collector refreshed={} openkb_indexed={}",
+                    refreshed.len(),
+                    indexed
+                );
+                Ok(())
+            }
+            Err(err) => {
+                let msg = format!("collector refreshed but openkb sync failed: {err}");
+                let _ = state.db.kv_set("upnote_refresh:last_error", &msg);
+                Err(msg)
+            }
+        },
+        Err(err) => {
+            let msg = format!("collector refresh failed: {err}");
             let _ = state.db.kv_set("upnote_refresh:last_error", &msg);
             Err(msg)
         }

@@ -330,9 +330,9 @@ async fn approve_note_draft(
     State(state): State<Arc<AppState>>,
     Path(id): Path<i64>,
 ) -> Result<Json<crate::db::NoteDraft>, ApiError> {
-    crate::vault::approve_note_draft(&state, id)
-        .map(Json)
-        .map_err(|e| api_err(400, e))
+    let draft = crate::vault::approve_note_draft(&state, id).map_err(|e| api_err(400, e))?;
+    let _ = crate::collector::sync_to_openkb(&state.config).await;
+    Ok(Json(draft))
 }
 
 async fn reject_note_draft(
@@ -514,7 +514,19 @@ async fn collector_ingest(
     };
     let collector = crate::collector::Collector::from_config(&state.config);
     match collector.ingest(&req.source, &opts).await {
-        Ok(record) => Ok(Json(json!({"status": "ok", "record": record}))),
+        Ok(record) => {
+            let (indexed, sync_error) = match crate::collector::sync_to_openkb(&state.config).await
+            {
+                Ok(n) => (Some(n), None),
+                Err(e) => (None, Some(e)),
+            };
+            Ok(Json(json!({
+                "status": "ok",
+                "record": record,
+                "indexed": indexed,
+                "sync_error": sync_error
+            })))
+        }
         Err(err) => Err(api_err(400, err.to_string())),
     }
 }
@@ -530,11 +542,22 @@ async fn collector_resources(State(state): State<Arc<AppState>>) -> Result<Json<
 async fn collector_refresh(State(state): State<Arc<AppState>>) -> Result<Json<Value>, ApiError> {
     let collector = crate::collector::Collector::from_config(&state.config);
     let now = chrono::Utc::now().timestamp();
-    collector
-        .refresh_due(now)
-        .await
-        .map(|refreshed| Json(json!({"status": "ok", "refreshed": refreshed})))
-        .map_err(|err| api_err(500, err.to_string()))
+    match collector.refresh_due(now).await {
+        Ok(refreshed) => {
+            let (indexed, sync_error) = match crate::collector::sync_to_openkb(&state.config).await
+            {
+                Ok(n) => (Some(n), None),
+                Err(e) => (None, Some(e)),
+            };
+            Ok(Json(json!({
+                "status": "ok",
+                "refreshed": refreshed,
+                "indexed": indexed,
+                "sync_error": sync_error
+            })))
+        }
+        Err(err) => Err(api_err(500, err.to_string())),
+    }
 }
 
 async fn skills_get(State(state): State<Arc<AppState>>) -> Result<Json<Value>, ApiError> {
