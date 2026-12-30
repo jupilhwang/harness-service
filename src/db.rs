@@ -448,6 +448,24 @@ impl Db {
         Ok(matches!(processed, Some(Some(_))))
     }
 
+    pub fn claim_event(&self, event_id: &str) -> rusqlite::Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let changed = conn.execute(
+            "UPDATE events SET processed_at = 'processing' WHERE event_id = ?1 AND processed_at IS NULL",
+            params![event_id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn release_event_claim(&self, event_id: &str) -> rusqlite::Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE events SET processed_at = NULL WHERE event_id = ?1 AND processed_at = 'processing'",
+            params![event_id],
+        )?;
+        Ok(())
+    }
+
     pub fn mark_event_processed(&self, event_id: &str) -> rusqlite::Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
@@ -857,6 +875,15 @@ impl Db {
         rows.collect()
     }
 
+    pub fn list_unfinished_jobs(&self) -> rusqlite::Result<Vec<Job>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT * FROM jobs WHERE status IN ('queued','running') ORDER BY created_at ASC, rowid ASC",
+        )?;
+        let rows = stmt.query_map([], row_to_job)?;
+        rows.collect()
+    }
+
     pub fn job_status_counts(&self) -> rusqlite::Result<std::collections::BTreeMap<String, usize>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare("SELECT status, COUNT(*) FROM jobs GROUP BY status")?;
@@ -869,15 +896,36 @@ impl Db {
         Ok(map)
     }
 
-    pub fn mark_job_running(&self, id: &str) -> rusqlite::Result<()> {
+    pub fn mark_job_running(&self, id: &str) -> rusqlite::Result<bool> {
         let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "UPDATE jobs SET status = 'running', started_at = ?1 WHERE id = ?2",
+        let changed = conn.execute(
+            "UPDATE jobs SET status = 'running', started_at = ?1
+             WHERE id = ?2 AND status = 'queued' AND (approval_required = 0 OR approved = 1)",
             params![now_rfc3339(), id],
         )?;
-        Ok(())
+        Ok(changed > 0)
     }
 
+    /// Terminal transition for a running job. Never overwrites a cancellation or
+    /// another terminal state written concurrently.
+    pub fn finish_running_job(
+        &self,
+        id: &str,
+        status: &str,
+        result: Option<&str>,
+        error: Option<&str>,
+        exit_code: Option<i32>,
+    ) -> rusqlite::Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let changed = conn.execute(
+            "UPDATE jobs SET status = ?1, result = ?2, error = ?3, exit_code = ?4, finished_at = ?5
+             WHERE id = ?6 AND status = 'running'",
+            params![status, result, error, exit_code, now_rfc3339(), id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Terminal transition for queued/running/waiting_approval jobs (cancel/recovery/reject).
     pub fn finish_job(
         &self,
         id: &str,
@@ -885,22 +933,32 @@ impl Db {
         result: Option<&str>,
         error: Option<&str>,
         exit_code: Option<i32>,
-    ) -> rusqlite::Result<()> {
+    ) -> rusqlite::Result<bool> {
         let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "UPDATE jobs SET status = ?1, result = ?2, error = ?3, exit_code = ?4, finished_at = ?5 WHERE id = ?6",
+        let changed = conn.execute(
+            "UPDATE jobs SET status = ?1, result = ?2, error = ?3, exit_code = ?4, finished_at = ?5
+             WHERE id = ?6 AND status NOT IN ('succeeded','failed','cancelled','rejected','timeout','interrupted')",
             params![status, result, error, exit_code, now_rfc3339(), id],
         )?;
-        Ok(())
+        Ok(changed > 0)
     }
 
-    pub fn set_job_approval(&self, id: &str, approved: bool) -> rusqlite::Result<()> {
+    pub fn approve_waiting_job(&self, id: &str, approve: bool) -> rusqlite::Result<bool> {
         let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "UPDATE jobs SET approved = ?1 WHERE id = ?2",
-            params![if approved { 1 } else { 0 }, id],
-        )?;
-        Ok(())
+        let changed = if approve {
+            conn.execute(
+                "UPDATE jobs SET approved = 1, status = 'queued'
+                 WHERE id = ?1 AND status = 'waiting_approval'",
+                params![id],
+            )?
+        } else {
+            conn.execute(
+                "UPDATE jobs SET approved = 0, status = 'rejected', error = 'rejected by approver', finished_at = ?2
+                 WHERE id = ?1 AND status = 'waiting_approval'",
+                params![id, now_rfc3339()],
+            )?
+        };
+        Ok(changed > 0)
     }
 
     pub fn set_job_status(&self, id: &str, status: &str) -> rusqlite::Result<()> {
@@ -910,6 +968,26 @@ impl Db {
             params![status, id],
         )?;
         Ok(())
+    }
+
+    pub fn transition_note_draft_status(
+        &self,
+        id: i64,
+        from_status: &str,
+        to_status: &str,
+        path: Option<&str>,
+    ) -> rusqlite::Result<Option<NoteDraft>> {
+        let conn = self.conn.lock().unwrap();
+        let changed = conn.execute(
+            "UPDATE note_drafts SET status = ?1, path = COALESCE(?2, path), updated_at = ?3
+             WHERE id = ?4 AND status = ?5",
+            params![to_status, path, now_rfc3339(), id, from_status],
+        )?;
+        drop(conn);
+        if changed == 0 {
+            return Ok(None);
+        }
+        self.get_note_draft(id)
     }
 
     pub fn get_telegram_session(

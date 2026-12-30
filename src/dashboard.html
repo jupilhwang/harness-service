@@ -388,15 +388,25 @@ function render(d) {
   document.getElementById("grid").innerHTML = cards.join("");
 }
 
+let inFlight = false;
 async function load() {
+  if (inFlight) return;
+  inFlight = true;
   const token = sessionStorage.getItem(TOKEN_KEY) || "";
   const headers = token ? { Authorization: `Bearer ${token}` } : {};
   try {
     const res = await fetch("/v1/overview", { headers });
     if (res.status === 401) {
       const entered = prompt("HARNESS_API_TOKEN:");
-      if (entered) sessionStorage.setItem(TOKEN_KEY, entered.trim());
-      return load();
+      if (entered) {
+        sessionStorage.setItem(TOKEN_KEY, entered.trim());
+        inFlight = false;
+        return load();
+      }
+      document.getElementById("healthDot").className = "dot bad";
+      document.getElementById("healthText").textContent = "auth required";
+      document.getElementById("subtitle").textContent = "HARNESS_API_TOKEN is required";
+      return;
     }
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     render(await res.json());
@@ -404,6 +414,8 @@ async function load() {
     document.getElementById("healthDot").className = "dot bad";
     document.getElementById("healthText").textContent = "unreachable";
     document.getElementById("subtitle").textContent = `overview fetch failed: ${err}`;
+  } finally {
+    inFlight = false;
   }
 }
 

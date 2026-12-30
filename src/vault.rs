@@ -64,9 +64,30 @@ fn table_exists(conn: &Connection, name: &str) -> bool {
     .unwrap_or(false)
 }
 
-fn count(conn: &Connection, sql: &str) -> usize {
-    conn.query_row(sql, [], |r| r.get::<_, i64>(0))
-        .unwrap_or(0) as usize
+fn count(conn: &Connection, sql: &str, label: &str, issues: &mut Vec<String>) -> usize {
+    match conn.query_row(sql, [], |r| r.get::<_, i64>(0)) {
+        Ok(n) => n as usize,
+        Err(err) => {
+            issues.push(format!("{label} query failed: {err}"));
+            0
+        }
+    }
+}
+
+fn count_row(
+    conn: &Connection,
+    sql: &str,
+    params: &[&dyn rusqlite::ToSql],
+    label: &str,
+    issues: &mut Vec<String>,
+) -> usize {
+    match conn.query_row(sql, params, |r| r.get::<_, i64>(0)) {
+        Ok(n) => n as usize,
+        Err(err) => {
+            issues.push(format!("{label} query failed: {err}"));
+            0
+        }
+    }
 }
 
 fn pattern_allows(pattern: &str, value: &str) -> bool {
@@ -105,7 +126,12 @@ pub fn lint(config: &Config, db: &Db) -> VaultLint {
     };
     if let Some(doc_db) = open_ro(&config.openkb_doc_db) {
         if table_exists(&doc_db, "documents") {
-            out.documents = count(&doc_db, "SELECT COUNT(*) FROM documents");
+            out.documents = count(
+                &doc_db,
+                "SELECT COUNT(*) FROM documents",
+                "documents",
+                &mut out.issues,
+            );
         }
     }
     let Some(conn) = open_ro(&config.openkb_memory_db) else {
@@ -116,21 +142,31 @@ pub fn lint(config: &Config, db: &Db) -> VaultLint {
         return out;
     };
     if table_exists(&conn, "doc_nodes") {
-        out.doc_nodes = count(&conn, "SELECT COUNT(*) FROM doc_nodes");
+        out.doc_nodes = count(
+            &conn,
+            "SELECT COUNT(*) FROM doc_nodes",
+            "doc_nodes",
+            &mut out.issues,
+        );
     }
     if table_exists(&conn, "doc_edges") {
-        out.doc_edges = count(&conn, "SELECT COUNT(*) FROM doc_edges");
+        out.doc_edges = count(
+            &conn,
+            "SELECT COUNT(*) FROM doc_edges",
+            "doc_edges",
+            &mut out.issues,
+        );
         if table_exists(&conn, "doc_nodes") && table_exists(&conn, "memory_blocks") {
-            out.pending_reference_count = conn
-                .query_row(
-                    "SELECT COUNT(*) FROM doc_edges e
-                     WHERE e.relation = 'pending_reference'
-                        OR (e.dst NOT IN (SELECT doc_id FROM doc_nodes)
-                            AND e.dst NOT IN (SELECT label FROM memory_blocks))",
-                    [],
-                    |r| r.get::<_, i64>(0),
-                )
-                .unwrap_or(0) as usize;
+            out.pending_reference_count = count_row(
+                &conn,
+                "SELECT COUNT(*) FROM doc_edges e
+                 WHERE e.relation = 'pending_reference'
+                    OR (e.dst NOT IN (SELECT doc_id FROM doc_nodes)
+                        AND e.dst NOT IN (SELECT label FROM memory_blocks))",
+                &[],
+                "pending references",
+                &mut out.issues,
+            );
             let mut stmt = conn
                 .prepare(
                     "SELECT src, dst, relation FROM doc_edges e
@@ -153,23 +189,23 @@ pub fn lint(config: &Config, db: &Db) -> VaultLint {
                     .map(|rows| rows.filter_map(|r| r.ok()).collect())
                     .unwrap_or_default();
             }
-            out.orphan_docs = conn
-                .query_row(
-                    "SELECT COUNT(*) FROM doc_nodes d
-                     WHERE NOT EXISTS (SELECT 1 FROM doc_edges e WHERE e.src = d.doc_id OR e.dst = d.doc_id)",
-                    [],
-                    |r| r.get::<_, i64>(0),
-                )
-                .unwrap_or(0) as usize;
-            out.duplicate_titles = conn
-                .query_row(
-                    "SELECT COUNT(*) FROM (
-                        SELECT LOWER(title) FROM doc_nodes GROUP BY LOWER(title) HAVING COUNT(*) > 1
-                     )",
-                    [],
-                    |r| r.get::<_, i64>(0),
-                )
-                .unwrap_or(0) as usize;
+            out.orphan_docs = count_row(
+                &conn,
+                "SELECT COUNT(*) FROM doc_nodes d
+                 WHERE NOT EXISTS (SELECT 1 FROM doc_edges e WHERE e.src = d.doc_id OR e.dst = d.doc_id)",
+                &[],
+                "orphan docs",
+                &mut out.issues,
+            );
+            out.duplicate_titles = count_row(
+                &conn,
+                "SELECT COUNT(*) FROM (
+                    SELECT LOWER(title) FROM doc_nodes GROUP BY LOWER(title) HAVING COUNT(*) > 1
+                 )",
+                &[],
+                "duplicate titles",
+                &mut out.issues,
+            );
             if let Ok(mut stmt) = conn.prepare(
                 "SELECT LOWER(title), COUNT(*) c FROM doc_nodes GROUP BY LOWER(title)
                  HAVING c > 1 ORDER BY c DESC, LOWER(title) LIMIT 10",
@@ -186,17 +222,22 @@ pub fn lint(config: &Config, db: &Db) -> VaultLint {
     }
     let mut relations: HashMap<String, usize> = HashMap::new();
     if table_exists(&conn, "memory_blocks") {
-        out.memory_blocks = count(&conn, "SELECT COUNT(*) FROM memory_blocks WHERE archived = 0");
+        out.memory_blocks = count(
+            &conn,
+            "SELECT COUNT(*) FROM memory_blocks WHERE archived = 0",
+            "memory_blocks",
+            &mut out.issues,
+        );
         let now = Utc::now().to_rfc3339();
-        out.expired_verify_by = conn
-            .query_row(
-                "SELECT COUNT(*) FROM memory_blocks
-                 WHERE archived = 0 AND verify_by IS NOT NULL AND verify_by != ''
-                   AND verify_by <= ?1 AND (outcome IS NULL OR outcome = 'pending')",
-                [now],
-                |r| r.get::<_, i64>(0),
-            )
-            .unwrap_or(0) as usize;
+        out.expired_verify_by = count_row(
+            &conn,
+            "SELECT COUNT(*) FROM memory_blocks
+             WHERE archived = 0 AND verify_by IS NOT NULL AND verify_by != ''
+               AND verify_by <= ?1 AND (outcome IS NULL OR outcome = 'pending')",
+            &[&now],
+            "expired verify_by",
+            &mut out.issues,
+        );
         if let Ok(mut stmt) = conn.prepare(
             "SELECT label, tags FROM memory_blocks WHERE archived = 0 ORDER BY label LIMIT 2100",
         ) {
@@ -219,34 +260,51 @@ pub fn lint(config: &Config, db: &Db) -> VaultLint {
         }
     }
     if table_exists(&conn, "memory_edges") {
-        out.memory_edges = count(&conn, "SELECT COUNT(*) FROM memory_edges");
+        out.memory_edges = count(
+            &conn,
+            "SELECT COUNT(*) FROM memory_edges",
+            "memory_edges",
+            &mut out.issues,
+        );
         out.possible_duplicates = count(
             &conn,
             "SELECT COUNT(*) FROM memory_edges WHERE relation = 'possible_duplicate'",
+            "possible duplicates",
+            &mut out.issues,
         );
-        if let Ok(mut stmt) =
-            conn.prepare("SELECT relation, COUNT(*) FROM memory_edges GROUP BY relation")
-        {
-            if let Ok(rows) = stmt.query_map([], |r| {
+        match conn.prepare("SELECT relation, COUNT(*) FROM memory_edges GROUP BY relation") {
+            Ok(mut stmt) => match stmt.query_map([], |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
             }) {
-                for (rel, n) in rows.flatten() {
-                    *relations.entry(rel).or_insert(0) += n as usize;
+                Ok(rows) => {
+                    for row in rows {
+                        match row {
+                            Ok((rel, n)) => *relations.entry(rel).or_insert(0) += n as usize,
+                            Err(err) => out.issues.push(format!("memory relation rows failed: {err}")),
+                        }
+                    }
                 }
-            }
+                Err(err) => out.issues.push(format!("memory relation query failed: {err}")),
+            },
+            Err(err) => out.issues.push(format!("memory relation prepare failed: {err}")),
         }
     }
     if table_exists(&conn, "doc_edges") {
-        if let Ok(mut stmt) =
-            conn.prepare("SELECT relation, COUNT(*) FROM doc_edges GROUP BY relation")
-        {
-            if let Ok(rows) = stmt.query_map([], |r| {
+        match conn.prepare("SELECT relation, COUNT(*) FROM doc_edges GROUP BY relation") {
+            Ok(mut stmt) => match stmt.query_map([], |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
             }) {
-                for (rel, n) in rows.flatten() {
-                    *relations.entry(rel).or_insert(0) += n as usize;
+                Ok(rows) => {
+                    for row in rows {
+                        match row {
+                            Ok((rel, n)) => *relations.entry(rel).or_insert(0) += n as usize,
+                            Err(err) => out.issues.push(format!("doc relation rows failed: {err}")),
+                        }
+                    }
                 }
-            }
+                Err(err) => out.issues.push(format!("doc relation query failed: {err}")),
+            },
+            Err(err) => out.issues.push(format!("doc relation prepare failed: {err}")),
         }
     }
     let mut rels: Vec<_> = relations.into_iter().collect();
@@ -334,10 +392,14 @@ fn lint_summary(lint: &VaultLint) -> String {
 pub async fn run_lint(state: &AppState) -> Result<VaultLint, String> {
     let lint = lint(&state.config, &state.db);
     let json_text = serde_json::to_string(&lint).map_err(|e| e.to_string())?;
-    let _ = state.db.kv_set("vault_lint:latest", &json_text);
-    let _ = state
+    state
         .db
-        .kv_set("vault_lint:last_run", &lint.generated_at);
+        .kv_set("vault_lint:latest", &json_text)
+        .map_err(|e| format!("vault lint persist failed: {e}"))?;
+    state
+        .db
+        .kv_set("vault_lint:last_run", &lint.generated_at)
+        .map_err(|e| format!("vault lint timestamp persist failed: {e}"))?;
     if let (Some(tg), Some(chat_id)) =
         (state.telegram.as_ref(), state.config.telegram_chat_id)
     {
@@ -397,6 +459,7 @@ pub async fn maybe_refresh_upnote(state: &AppState) {
     }
     let fut = Command::new(&state.config.openkb_bin)
         .args(["workspace", "--action", "refresh", "--json"])
+        .kill_on_drop(true)
         .output();
     let result = match tokio::time::timeout(Duration::from_secs(120), fut).await {
         Ok(Ok(out)) if out.status.success() => {
@@ -471,12 +534,20 @@ pub fn recall_documents(config: &Config, project: Option<&str>) -> Vec<Value> {
     }
     let mut out = Vec::new();
     let (sql, params): (&str, Vec<String>) = match project.map(str::trim).filter(|p| !p.is_empty()) {
-        Some(p) => (
-            "SELECT doc_id, title, path, updated_at FROM doc_nodes
-             WHERE LOWER(path) LIKE ?1 OR LOWER(title) LIKE ?1
-             ORDER BY updated_at DESC LIMIT 8",
-            vec![format!("%{}%", p.to_lowercase())],
-        ),
+        Some(p) => {
+            let escaped = p
+                .to_lowercase()
+                .replace('\\', "\\\\")
+                .replace('%', "\\%")
+                .replace('_', "\\_");
+            (
+                "SELECT doc_id, title, path, updated_at FROM doc_nodes
+                 WHERE LOWER(path) LIKE ?1 ESCAPE '\\' OR LOWER(title) LIKE ?1 ESCAPE '\\'
+                    OR LOWER(title) = ?2
+                 ORDER BY updated_at DESC LIMIT 8",
+                vec![format!("%{escaped}%"), p.to_lowercase()],
+            )
+        }
         None => (
             "SELECT doc_id, title, path, updated_at FROM doc_nodes
              ORDER BY updated_at DESC LIMIT 8",
@@ -500,7 +571,7 @@ pub fn recall_documents(config: &Config, project: Option<&str>) -> Vec<Value> {
             Err(_) => return out,
         }
     } else {
-        match stmt.query_map([&params[0]], |r| {
+        match stmt.query_map([&params[0], &params[1]], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
@@ -622,32 +693,47 @@ pub fn approve_note_draft(state: &AppState, id: i64) -> Result<NoteDraft, String
     let dir: PathBuf = state.config.note_writeback_dir.clone();
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let slug = slugify(&draft.title);
-    let mut path = dir.join(format!("{slug}.md"));
-    if path.exists() {
-        path = dir.join(format!("{slug}-{id}.md"));
-    }
+    let path = dir.join(format!("{slug}-{id}.md"));
     let tags_json = serde_json::to_string(&draft.tags).unwrap_or_else(|_| "[]".into());
     let related_json =
         serde_json::to_string(&draft.related_to).unwrap_or_else(|_| "[]".into());
-    let safe_title = draft.title.replace('"', "\\\"");
+    let safe_title = serde_json::to_string(&draft.title).map_err(|e| e.to_string())?;
     let body = format!(
-        "---\ntitle: \"{safe_title}\"\ntags: {tags_json}\nrelated_to: {related_json}\ncreated_at: {}\nsource: harness-service\n---\n\n{}\n",
+        "---\ntitle: {safe_title}\ntags: {tags_json}\nrelated_to: {related_json}\ncreated_at: {}\nsource: harness-service\n---\n\n{}\n",
         draft.created_at, draft.content
     );
-    std::fs::write(&path, body).map_err(|e| format!("note write failed: {e}"))?;
-    state
+    {
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&path)
+            .map_err(|e| format!("note write failed: {e}"))?;
+        file.write_all(body.as_bytes())
+            .map_err(|e| format!("note write failed: {e}"))?;
+    }
+    match state
         .db
-        .update_note_draft_status(id, "approved", Some(&path.to_string_lossy()))
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| format!("note draft {id} not found after approval"))
+        .transition_note_draft_status(id, "pending", "approved", Some(&path.to_string_lossy()))
+    {
+        Ok(Some(done)) => Ok(done),
+        Ok(None) => {
+            let _ = std::fs::remove_file(&path);
+            Err(format!("note draft {id} is no longer pending"))
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&path);
+            Err(e.to_string())
+        }
+    }
 }
 
 pub fn reject_note_draft(state: &AppState, id: i64) -> Result<NoteDraft, String> {
     state
         .db
-        .update_note_draft_status(id, "rejected", None)
+        .transition_note_draft_status(id, "pending", "rejected", None)
         .map_err(|e| e.to_string())?
-        .ok_or_else(|| format!("note draft {id} not found"))
+        .ok_or_else(|| format!("note draft {id} is not pending or not found"))
 }
 
 #[cfg(test)]

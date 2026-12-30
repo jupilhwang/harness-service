@@ -17,7 +17,10 @@ pub async fn dashboard_page() -> Html<&'static str> {
 }
 
 async fn run_cmd(program: &str, args: &[&str], timeout_ms: u64) -> Result<String, String> {
-    let fut = tokio::process::Command::new(program).args(args).output();
+    let fut = tokio::process::Command::new(program)
+        .args(args)
+        .kill_on_drop(true)
+        .output();
     match tokio::time::timeout(Duration::from_millis(timeout_ms), fut).await {
         Err(_) => Err(format!("timeout after {timeout_ms}ms")),
         Ok(Err(e)) => Err(e.to_string()),

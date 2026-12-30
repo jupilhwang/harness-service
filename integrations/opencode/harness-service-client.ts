@@ -5,7 +5,7 @@
  * POST /v1/events and buffered to disk when the service is unavailable;
  * the next call flushes them in order (idempotent by event_id).
  */
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { homedir } from "node:os";
 import { randomUUID } from "node:crypto";
@@ -162,26 +162,100 @@ export class HarnessServiceClient {
     return headers;
   }
 
-  private readQueue(): HarnessEvent[] {
+  private withQueueLock<T>(fn: () => T): T {
+    mkdirSync(dirname(this.bufferPath), { recursive: true });
+    const lockPath = `${this.bufferPath}.lock`;
+    const wait = new Int32Array(new SharedArrayBuffer(4));
+    const deadline = Date.now() + 5000;
+    for (;;) {
+      try {
+        mkdirSync(lockPath);
+        break;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+        try {
+          if (Date.now() - statSync(lockPath).mtimeMs > 10_000) {
+            rmSync(lockPath, { recursive: true, force: true });
+            continue;
+          }
+        } catch {}
+        if (Date.now() >= deadline) {
+          throw new Error(`timed out waiting for event queue lock: ${lockPath}`);
+        }
+        Atomics.wait(wait, 0, 0, 10);
+      }
+    }
+    try {
+      return fn();
+    } finally {
+      rmSync(lockPath, { recursive: true, force: true });
+    }
+  }
+
+  private readQueueUnlocked(): HarnessEvent[] {
     try {
       const raw = JSON.parse(readFileSync(this.bufferPath, "utf8"));
-      return Array.isArray(raw) ? (raw as HarnessEvent[]) : [];
-    } catch {
+      if (Array.isArray(raw)) return raw as HarnessEvent[];
+      const quarantine = `${this.bufferPath}.corrupt-${Date.now()}`;
+      try { renameSync(this.bufferPath, quarantine); } catch {}
+      return [];
+    } catch (err) {
+      if (existsSync(this.bufferPath)) {
+        const quarantine = `${this.bufferPath}.corrupt-${Date.now()}`;
+        try { renameSync(this.bufferPath, quarantine); } catch {}
+      }
       return [];
     }
   }
 
-  private writeQueue(events: HarnessEvent[]): void {
+  private writeQueueUnlocked(events: HarnessEvent[]): void {
     mkdirSync(dirname(this.bufferPath), { recursive: true });
-    const tmp = `${this.bufferPath}.tmp`;
+    const tmp = `${this.bufferPath}.${process.pid}.${randomUUID()}.tmp`;
     writeFileSync(tmp, JSON.stringify(events));
     renameSync(tmp, this.bufferPath);
   }
 
+  private readQueue(): HarnessEvent[] {
+    return this.withQueueLock(() => this.readQueueUnlocked());
+  }
+
+  private updateQueue(fn: (events: HarnessEvent[]) => HarnessEvent[]): HarnessEvent[] {
+    return this.withQueueLock(() => {
+      const next = fn(this.readQueueUnlocked());
+      this.writeQueueUnlocked(next);
+      return next;
+    });
+  }
+
+  private removeDelivered(delivered: HarnessEvent[]): number {
+    const ids = new Set(delivered.map((e) => e.event_id));
+    const next = this.updateQueue((current) => current.filter((e) => !ids.has(e.event_id)));
+    return next.length;
+  }
+
+  private batches(events: HarnessEvent[]): HarnessEvent[][] {
+    const batches: HarnessEvent[][] = [];
+    let current: HarnessEvent[] = [];
+    let bytes = 2;
+    for (const event of events) {
+      const size = Buffer.byteLength(JSON.stringify(event)) + 1;
+      if (current.length > 0 && (current.length >= 100 || bytes + size > 200_000)) {
+        batches.push(current);
+        current = [];
+        bytes = 2;
+      }
+      current.push(event);
+      bytes += size;
+    }
+    if (current.length > 0) batches.push(current);
+    return batches;
+  }
+
   private enqueue(events: HarnessEvent[]): number {
-    const merged = [...this.readQueue(), ...events];
-    const kept = merged.slice(Math.max(0, merged.length - this.maxBuffer));
-    this.writeQueue(kept);
+    const kept = this.updateQueue((current) => {
+      const merged = [...current, ...events];
+      return merged.slice(Math.max(0, merged.length - this.maxBuffer));
+    });
     return kept.length;
   }
 
@@ -193,6 +267,7 @@ export class HarnessServiceClient {
         method: "POST",
         headers: this.headers(),
         body: JSON.stringify({ events: batch }),
+        signal: AbortSignal.timeout(10000),
       });
       if (!resp.ok) return { ok: false };
       const body = (await resp.json().catch(() => ({}))) as { processed?: number };
@@ -206,31 +281,55 @@ export class HarnessServiceClient {
   async sendEvents(
     events: HarnessEvent[],
   ): Promise<{ delivered: boolean; buffered: number; processed?: number }> {
-    if (events.length === 0) return { delivered: true, buffered: this.readQueue().length };
-    const sanitized = events.map(sanitizeEvent);
-    const pending = [...this.readQueue().map(sanitizeEvent), ...sanitized];
-    const result = await this.tryPost(pending);
-    if (result.ok) {
-      this.writeQueue([]);
-      return { delivered: true, buffered: 0, processed: result.processed };
+    if (events.length === 0) {
+      return { delivered: true, buffered: this.readQueue().length };
     }
-    const buffered = this.enqueue(sanitized);
-    return { delivered: false, buffered };
+    const sanitized = events.map(sanitizeEvent);
+    const pending = this.updateQueue((current) => {
+      const merged = [...current.map(sanitizeEvent), ...sanitized];
+      return merged.slice(Math.max(0, merged.length - this.maxBuffer));
+    });
+    const batches = this.batches(pending);
+    const delivered: HarnessEvent[] = [];
+    let processed: number | undefined;
+    for (const batch of batches) {
+      const result = await this.tryPost(batch);
+      if (!result.ok) {
+        const remaining = this.removeDelivered(delivered);
+        return {
+          delivered: delivered.length > 0,
+          buffered: remaining,
+          processed,
+        };
+      }
+      delivered.push(...batch);
+      processed = result.processed;
+    }
+    this.removeDelivered(delivered);
+    return { delivered: true, buffered: 0, processed };
   }
 
   async flush(): Promise<number> {
     const pending = this.readQueue().map(sanitizeEvent);
     if (pending.length === 0) return 0;
-    const result = await this.tryPost(pending);
-    if (result.ok) {
-      this.writeQueue([]);
-      return 0;
+    const batches = this.batches(pending);
+    const delivered: HarnessEvent[] = [];
+    for (const batch of batches) {
+      const result = await this.tryPost(batch);
+      if (!result.ok) {
+        return this.removeDelivered(delivered);
+      }
+      delivered.push(...batch);
     }
-    return pending.length;
+    this.removeDelivered(delivered);
+    return 0;
   }
 
   async getStatus(): Promise<unknown> {
-    const resp = await this.fetchImpl(`${this.baseUrl}/v1/status`, { headers: this.headers() });
+    const resp = await this.fetchImpl(`${this.baseUrl}/v1/status`, {
+      headers: this.headers(),
+      signal: AbortSignal.timeout(10000),
+    });
     if (!resp.ok) throw new Error(`status failed: ${resp.status}`);
     return resp.json();
   }
@@ -243,6 +342,7 @@ export class HarnessServiceClient {
     if (project) query.set("project", project);
     const resp = await this.fetchImpl(`${this.baseUrl}/v1/recall?${query.toString()}`, {
       headers: this.headers(),
+      signal: AbortSignal.timeout(10000),
     });
     if (!resp.ok) throw new Error(`recall failed: ${resp.status}`);
     return resp.json();
@@ -253,6 +353,7 @@ export class HarnessServiceClient {
       method: "POST",
       headers: this.headers(),
       body: JSON.stringify({ apply }),
+      signal: AbortSignal.timeout(10000),
     });
     if (!resp.ok) throw new Error(`improve failed: ${resp.status}`);
     return resp.json();

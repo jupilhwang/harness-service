@@ -87,7 +87,8 @@ pub fn spawn_poller(state: Arc<AppState>) {
                                 );
                                 continue;
                             }
-                            if let Some(job_id) = latest_running_job_for_chat(&state, chat_id) {
+                            let draft_id = stop.get("draft_id").and_then(Value::as_i64);
+                            if let Some(job_id) = latest_running_job_for_chat(&state, chat_id, draft_id) {
                                 match state.gateway.cancel_job(&job_id) {
                                     Ok(job) => {
                                         tracing::info!(
@@ -154,7 +155,11 @@ async fn handle_callback(state: &Arc<AppState>, chat_id: i64, data: &str) -> Str
     "unknown action".to_string()
 }
 
-fn latest_running_job_for_chat(state: &Arc<AppState>, chat_id: i64) -> Option<String> {
+fn latest_running_job_for_chat(
+    state: &Arc<AppState>,
+    chat_id: i64,
+    draft_id: Option<i64>,
+) -> Option<String> {
     let requester = format!("tg:{chat_id}");
     state
         .db
@@ -162,7 +167,11 @@ fn latest_running_job_for_chat(state: &Arc<AppState>, chat_id: i64) -> Option<St
         .ok()?
         .into_iter()
         .find(|job| {
-            job.requester.as_deref() == Some(requester.as_str()) && job.status == "running"
+            job.requester.as_deref() == Some(requester.as_str())
+                && job.status == "running"
+                && draft_id
+                    .map(|id| crate::gateway::draft_id_for_job(&job.id) == id)
+                    .unwrap_or(false)
         })
         .map(|job| job.id)
 }

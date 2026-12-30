@@ -31,6 +31,8 @@ pub fn upsert_rules_section(existing: &str, section: &str) -> String {
 
 /// Returns true when the file changed. Missing files are created.
 pub fn write_rules_section(path: &Path, section: &str) -> std::io::Result<bool> {
+    static RULES_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = RULES_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let existing = match fs::read_to_string(path) {
         Ok(text) => text,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
@@ -43,13 +45,23 @@ pub fn write_rules_section(path: &Path, section: &str) -> std::io::Result<bool> 
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    fs::write(path, updated)?;
+    let tmp = path.with_extension(format!(
+        "tmp-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    fs::write(&tmp, updated)?;
+    fs::rename(&tmp, path)?;
     Ok(true)
 }
 
 /// Slug compatible with openkb's `auto-<words>` convention.
 pub fn skill_slug(signature: &str) -> String {
     let mut slug = String::from("auto");
+    let mut truncated = false;
     for word in signature.split_whitespace() {
         let cleaned: String = word
             .chars()
@@ -60,6 +72,7 @@ pub fn skill_slug(signature: &str) -> String {
             continue;
         }
         if slug.len() + 1 + cleaned.len() > 64 {
+            truncated = true;
             break;
         }
         slug.push('-');
@@ -67,6 +80,17 @@ pub fn skill_slug(signature: &str) -> String {
     }
     if slug == "auto" {
         format!("auto-task-{}", hash16(signature).chars().take(8).collect::<String>())
+    } else if truncated {
+        let suffix = format!("-{}", hash16(signature).chars().take(8).collect::<String>());
+        let keep = 64usize.saturating_sub(suffix.len());
+        if slug.len() > keep {
+            slug.truncate(keep);
+            while !slug.is_char_boundary(slug.len()) {
+                slug.pop();
+            }
+        }
+        slug.push_str(&suffix);
+        slug
     } else {
         slug
     }
@@ -140,8 +164,15 @@ pub fn write_skill_if_absent(
         return Ok(false);
     }
     fs::create_dir_all(&dir)?;
-    fs::write(&path, content)?;
-    Ok(true)
+    use std::io::Write;
+    match fs::OpenOptions::new().create_new(true).write(true).open(&path) {
+        Ok(mut file) => {
+            file.write_all(content.as_bytes())?;
+            Ok(true)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(err) => Err(err),
+    }
 }
 
 #[cfg(test)]

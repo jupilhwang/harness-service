@@ -175,25 +175,30 @@ pub async fn ingest_events(state: &AppState, events: Vec<EventInput>) -> EventsR
             .db
             .insert_event(&ev.event_id, &ev.kind, session_id, &payload)
         {
-            Ok(true) => {}
-            Ok(false) => {
-                // previously received but not finished? allow retry; otherwise duplicate
-                match state.db.event_was_processed(&ev.event_id) {
-                    Ok(false) => {}
-                    _ => {
-                        resp.duplicates += 1;
-                        continue;
-                    }
-                }
-            }
+            Ok(_) => {}
             Err(err) => {
                 resp.errors.push(format!("{}: db error: {err}", ev.event_id));
                 continue;
             }
         }
+        match state.db.claim_event(&ev.event_id) {
+            Ok(true) => {}
+            Ok(false) => {
+                resp.duplicates += 1;
+                continue;
+            }
+            Err(err) => {
+                resp.errors.push(format!("{}: db claim error: {err}", ev.event_id));
+                continue;
+            }
+        }
         match process_event(state, &ev).await {
             Ok(()) => {
-                let _ = state.db.mark_event_processed(&ev.event_id);
+                if let Err(err) = state.db.mark_event_processed(&ev.event_id) {
+                    let _ = state.db.release_event_claim(&ev.event_id);
+                    resp.errors.push(format!("{}: db complete error: {err}", ev.event_id));
+                    continue;
+                }
                 resp.processed += 1;
                 if ev.kind == "session-end" && state.config.auto_improve {
                     match run_improve(state, true).await {
@@ -203,6 +208,7 @@ pub async fn ingest_events(state: &AppState, events: Vec<EventInput>) -> EventsR
                 }
             }
             Err(err) => {
+                let _ = state.db.release_event_claim(&ev.event_id);
                 resp.errors.push(format!("{}: {err}", ev.event_id));
             }
         }
@@ -560,7 +566,8 @@ pub async fn run_improve(state: &AppState, apply: bool) -> Result<ImproveReport,
                         &prediction,
                         &verify_by,
                     );
-                    let _ = state.db.create_note_draft(
+                    let _ = crate::vault::create_note_draft(
+                        state,
                         &format!("Auto rule {label}"),
                         &content,
                         &["auto-rule".to_string(), "error-pattern".to_string()],
@@ -725,7 +732,8 @@ pub async fn run_improve(state: &AppState, apply: bool) -> Result<ImproveReport,
                                 &prediction,
                                 &verify_by,
                             );
-                            let _ = state.db.create_note_draft(
+                            let _ = crate::vault::create_note_draft(
+                                state,
                                 &format!("Auto skill {slug}"),
                                 &block_content,
                                 &["skill-draft".to_string(), "auto-generated".to_string()],
@@ -956,7 +964,7 @@ pub async fn recall_with_context(
         // openkb recall also returns project-less global blocks; scope to the requested project.
         value = filter_recall_for_project(value, project);
     }
-    let (mut value, truncation) = apply_recall_cap(value, config);
+    let (mut value, mut truncation) = apply_recall_cap(value, config);
 
     let mut label_set = BTreeSet::new();
     collect_recalled_labels(&value, &mut label_set);
@@ -1030,7 +1038,33 @@ pub async fn recall_with_context(
         .collect();
     let evidence_total: usize = evidence_stats.values().sum();
     let promotions_total: usize = promotions.values().sum();
-    let documents = crate::vault::recall_documents(config, project);
+    let mut documents = crate::vault::recall_documents(config, project);
+    let max_chars = config.recall_max_chars.max(1);
+    let max_blocks = config.recall_max_blocks.max(1);
+    let mut used_chars = truncation
+        .get("payload_chars")
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as usize;
+    let original_docs = documents.len();
+    let mut kept_docs = Vec::new();
+    for doc in documents.drain(..) {
+        let size = serde_json::to_string(&doc)
+            .map(|serialized| serialized.chars().count())
+            .unwrap_or(0);
+        if kept_docs.len() >= max_blocks || used_chars.saturating_add(size) > max_chars {
+            continue;
+        }
+        used_chars += size;
+        kept_docs.push(doc);
+    }
+    let omitted_docs = original_docs.saturating_sub(kept_docs.len());
+    if omitted_docs > 0 {
+        if let Some(obj) = truncation.as_object_mut() {
+            obj.insert("truncated".into(), Value::Bool(true));
+            obj.insert("omitted_documents".into(), Value::from(omitted_docs));
+        }
+    }
+    let documents = kept_docs;
     let truth = serde_json::json!({
         "trigger": trigger,
         "project": project,
@@ -1212,17 +1246,18 @@ pub async fn auto_verify_due(state: &AppState) -> VerifyReport {
             }
         };
         report.checked += 1;
+        if outcome == "refuted" {
+            if let Err(err) = state.openkb.memory_archive(&label, true).await {
+                report.errors.push(format!("archive {label} failed: {err}"));
+                continue;
+            }
+        }
         match update_review_outcome(state, review.id, outcome, Some(&notes)).await {
             Ok(Some(_)) => {
                 if outcome == "confirmed" {
                     report.confirmed.push(label.clone());
                 } else {
                     report.refuted.push(label.clone());
-                    if let Err(err) = state.openkb.memory_archive(&label, true).await {
-                        report
-                            .errors
-                            .push(format!("archive {label} failed: {err}"));
-                    }
                 }
             }
             Ok(None) => report.errors.push(format!("review {} vanished", review.id)),

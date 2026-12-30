@@ -465,10 +465,19 @@ async fn telegram_prompt_streams_deepseek_session_and_resumes() {
             .any(|j| j.prompt == "cancel me" && j.status == "running")
     })
     .await;
+    let cancel_job_id = state
+        .db
+        .list_jobs(50)
+        .unwrap()
+        .into_iter()
+        .find(|j| j.prompt == "cancel me")
+        .unwrap()
+        .id;
+    let draft_id = harness_service::gateway::draft_id_for_job(&cancel_job_id);
     let rich_before = mock.rich.lock().unwrap().len();
     mock.queue.lock().unwrap().push(json!({
         "update_id": 1008,
-        "stopped_message_generation": {"chat": {"id": 111}, "draft_id": 123}
+        "stopped_message_generation": {"chat": {"id": 111}, "draft_id": draft_id}
     }));
     wait_until("stopped generation cancels job", || {
         state

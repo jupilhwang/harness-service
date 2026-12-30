@@ -91,45 +91,91 @@ async fn run_process(
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }
-    match tokio::time::timeout(timeout, cmd.output()).await {
-        Ok(Ok(out)) => {
-            let stdout = String::from_utf8_lossy(&out.stdout).to_string();
-            let stderr = String::from_utf8_lossy(&out.stderr).to_string();
-            let mut combined = stdout;
-            if !stderr.trim().is_empty() {
-                if !combined.is_empty() && !combined.ends_with('\n') {
-                    combined.push('\n');
-                }
-                combined.push_str(&stderr);
-            }
-            let combined = truncate_out(&combined);
-            let code = out.status.code();
-            if out.status.success() {
-                ExecOutcome {
-                    status: "succeeded".into(),
-                    output: combined,
-                    exit_code: code,
-                    session_id: None,
-                    error: None,
-                }
-            } else {
-                ExecOutcome {
-                    status: "failed".into(),
-                    output: combined,
-                    exit_code: code,
-                    session_id: None,
-                    error: Some(format!("process exited with {:?}", out.status.code())),
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(err) => return ExecOutcome::failed(format!("failed to spawn {bin}: {err}")),
+    };
+    async fn read_capped<R: tokio::io::AsyncRead + Unpin>(mut r: R, cap: usize) -> Vec<u8> {
+        use tokio::io::AsyncReadExt;
+        let mut out = Vec::new();
+        let mut buf = [0u8; 8192];
+        loop {
+            match r.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if out.len() < cap {
+                        let take = (cap - out.len()).min(n);
+                        out.extend_from_slice(&buf[..take]);
+                    }
                 }
             }
         }
-        Ok(Err(err)) => ExecOutcome::failed(format!("failed to spawn {bin}: {err}")),
-        Err(_) => ExecOutcome {
-            status: "timeout".into(),
-            output: String::new(),
-            exit_code: None,
+        out
+    }
+    let stdout_task = child
+        .stdout
+        .take()
+        .map(|out| tokio::spawn(read_capped(out, 400_000)));
+    let stderr_task = child
+        .stderr
+        .take()
+        .map(|err| tokio::spawn(read_capped(err, 400_000)));
+    let status = match tokio::time::timeout(timeout, child.wait()).await {
+        Ok(Ok(status)) => status,
+        Ok(Err(err)) => return ExecOutcome::failed(format!("failed to run {bin}: {err}")),
+        Err(_) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return ExecOutcome {
+                status: "timeout".into(),
+                output: String::new(),
+                exit_code: None,
+                session_id: None,
+                error: Some(format!("execution timed out after {}s", timeout.as_secs())),
+            };
+        }
+    };
+    let stdout = match stdout_task {
+        Some(t) => t
+            .await
+            .ok()
+            .map(|b| String::from_utf8_lossy(&b).to_string())
+            .unwrap_or_default(),
+        None => String::new(),
+    };
+    let stderr = match stderr_task {
+        Some(t) => t
+            .await
+            .ok()
+            .map(|b| String::from_utf8_lossy(&b).to_string())
+            .unwrap_or_default(),
+        None => String::new(),
+    };
+    let mut combined = stdout;
+    if !stderr.trim().is_empty() {
+        if !combined.is_empty() && !combined.ends_with('\n') {
+            combined.push('\n');
+        }
+        combined.push_str(&stderr);
+    }
+    let combined = truncate_out(&combined);
+    let code = status.code();
+    if status.success() {
+        ExecOutcome {
+            status: "succeeded".into(),
+            output: combined,
+            exit_code: code,
             session_id: None,
-            error: Some(format!("execution timed out after {}s", timeout.as_secs())),
-        },
+            error: None,
+        }
+    } else {
+        ExecOutcome {
+            status: "failed".into(),
+            output: combined,
+            exit_code: code,
+            session_id: None,
+            error: Some(format!("process exited with {code:?}")),
+        }
     }
 }
 
@@ -161,7 +207,13 @@ impl Executor for LlmExecutor {
         if let Some(key) = self.config.llm_api_key.as_deref().filter(|k| !k.is_empty()) {
             req = req.bearer_auth(key);
         }
-        match tokio::time::timeout(ctx.timeout, req.send()).await {
+        let request = async {
+            let resp = req.send().await.map_err(|e| e.to_string())?;
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            Ok::<(reqwest::StatusCode, String), String>((status, body))
+        };
+        match tokio::time::timeout(ctx.timeout, request).await {
             Err(_) => ExecOutcome {
                 status: "timeout".into(),
                 output: String::new(),
@@ -173,9 +225,7 @@ impl Executor for LlmExecutor {
                 )),
             },
             Ok(Err(err)) => ExecOutcome::failed(format!("LLM request failed: {err}")),
-            Ok(Ok(resp)) => {
-                let status = resp.status();
-                let body = resp.text().await.unwrap_or_default();
+            Ok(Ok((status, body))) => {
                 if !status.is_success() {
                     return ExecOutcome::failed(format!(
                         "LLM API returned {status}: {}",
@@ -299,6 +349,8 @@ struct AcpRunner {
     stderr_buf: std::sync::Arc<std::sync::Mutex<String>>,
     progress: Option<mpsc::UnboundedSender<String>>,
     text: String,
+    text_chars: usize,
+    last_progress: Option<tokio::time::Instant>,
     next_id: u64,
 }
 
@@ -330,13 +382,23 @@ impl AcpRunner {
             if update.get("sessionUpdate").and_then(Value::as_str) == Some("agent_message_chunk") {
                 if let Some(chunk) = update.pointer("/content/text").and_then(Value::as_str) {
                     if !chunk.is_empty() {
-                        if self.text.chars().count() < 100_000 {
-                            self.text.push_str(chunk);
+                        let remaining = 100_000usize.saturating_sub(self.text_chars);
+                        if remaining > 0 {
+                            let take: String = chunk.chars().take(remaining).collect();
+                            self.text_chars += take.chars().count();
+                            self.text.push_str(&take);
                         }
                         if let Some(tx) = &self.progress {
-                            let cleaned = clean_agent_text(&self.text);
-                            if !cleaned.trim().is_empty() {
-                                let _ = tx.send(cleaned);
+                            let due = self
+                                .last_progress
+                                .map(|at| at.elapsed() >= std::time::Duration::from_millis(500))
+                                .unwrap_or(true);
+                            if due {
+                                let cleaned = clean_agent_text(&self.text);
+                                if !cleaned.trim().is_empty() {
+                                    let _ = tx.send(cleaned);
+                                    self.last_progress = Some(tokio::time::Instant::now());
+                                }
                             }
                         }
                     }
@@ -456,7 +518,10 @@ async fn run_acp(config: &Config, cwd: &Path, ctx: &ExecContext) -> ExecOutcome 
                         if let Ok(mut g) = buf.lock() {
                             g.push_str(&String::from_utf8_lossy(&tmp[..n]));
                             if g.len() > 4000 {
-                                let cut = g.len() - 4000;
+                                let mut cut = g.len() - 4000;
+                                while cut < g.len() && !g.is_char_boundary(cut) {
+                                    cut += 1;
+                                }
                                 g.drain(..cut);
                             }
                         }
@@ -501,6 +566,7 @@ async fn run_acp(config: &Config, cwd: &Path, ctx: &ExecContext) -> ExecOutcome 
         .map(str::to_string);
     let prompt = ctx.job.prompt.clone();
     let cwd_str = cwd.to_string_lossy().to_string();
+    let mut current_session_id = prior_session.clone();
 
     let mut client = AcpRunner {
         stdin,
@@ -508,6 +574,8 @@ async fn run_acp(config: &Config, cwd: &Path, ctx: &ExecContext) -> ExecOutcome 
         stderr_buf,
         progress: ctx.progress.clone(),
         text: String::new(),
+        text_chars: 0,
+        last_progress: None,
         next_id: 0,
     };
 
@@ -550,6 +618,7 @@ async fn run_acp(config: &Config, cwd: &Path, ctx: &ExecContext) -> ExecOutcome 
                 .map(str::to_string)
                 .ok_or_else(|| "session/new missing sessionId".to_string())?;
         }
+        current_session_id = Some(session_id.clone());
         client
             .call(
                 "session/set_config_option",
@@ -593,7 +662,7 @@ async fn run_acp(config: &Config, cwd: &Path, ctx: &ExecContext) -> ExecOutcome 
     let _ = child.wait().await;
     let output = truncate_out(&clean_agent_text(&client.text));
     match result {
-        Ok(Ok((sid, stop))) if stop == "end_turn" || stop == "max_tokens" => ExecOutcome {
+        Ok(Ok((sid, stop))) if stop == "end_turn" => ExecOutcome {
             status: "succeeded".into(),
             output,
             exit_code: Some(0),
@@ -605,21 +674,21 @@ async fn run_acp(config: &Config, cwd: &Path, ctx: &ExecContext) -> ExecOutcome 
             output,
             exit_code: None,
             error: Some(format!("opencode acp stopped with {stop}")),
-            session_id: prior_session,
+            session_id: current_session_id,
         },
         Ok(Err(err)) => ExecOutcome {
             status: "failed".into(),
             output,
             exit_code: None,
             error: Some(err),
-            session_id: prior_session,
+            session_id: current_session_id,
         },
         Err(_) => ExecOutcome {
             status: "timeout".into(),
             output,
             exit_code: None,
             error: Some(format!("execution timed out after {}s", ctx.timeout.as_secs())),
-            session_id: prior_session,
+            session_id: current_session_id,
         },
     }
 }

@@ -47,7 +47,7 @@ enum TgLiveMode {
     Edit,
 }
 
-fn draft_id_for_job(job_id: &str) -> i64 {
+pub fn draft_id_for_job(job_id: &str) -> i64 {
     let mut hash: u64 = 1469598103934665603;
     for byte in job_id.bytes() {
         hash ^= byte as u64;
@@ -419,7 +419,13 @@ impl Gateway {
             .await;
         });
         let abort = handle.abort_handle();
-        self.running.lock().unwrap().insert(handle_key, abort);
+        self.running.lock().unwrap().insert(handle_key.clone(), abort);
+        // A fast job can finish before its handle is inserted; remove stale handle.
+        if let Ok(Some(job)) = self.db.get_job(&handle_key) {
+            if !matches!(job.status.as_str(), "queued" | "running") {
+                self.running.lock().unwrap().remove(&handle_key);
+            }
+        }
     }
 
     pub fn get_job(&self, id: &str) -> GwResult<Job> {
@@ -446,17 +452,25 @@ impl Gateway {
                 return Err((409, format!("job '{id}' is already {}", job.status)));
             }
             "running" => {
-                self.db
+                let changed = self
+                    .db
                     .finish_job(id, "cancelled", None, Some("cancelled by request"), None)
                     .map_err(internal)?;
+                if !changed {
+                    return Err((409, format!("job '{id}' is no longer cancellable")));
+                }
                 if let Some(handle) = self.running.lock().unwrap().remove(id) {
                     handle.abort();
                 }
             }
             _ => {
-                self.db
+                let changed = self
+                    .db
                     .finish_job(id, "cancelled", None, Some("cancelled by request"), None)
                     .map_err(internal)?;
+                if !changed {
+                    return Err((409, format!("job '{id}' is no longer cancellable")));
+                }
             }
         }
         self.get_job(id)
@@ -495,15 +509,11 @@ impl Gateway {
                 format!("job '{id}' is {} and not waiting for approval", job.status),
             ));
         }
+        if !self.db.approve_waiting_job(id, approve).map_err(internal)? {
+            return Err((409, format!("job '{id}' approval state changed")));
+        }
         if approve {
-            self.db.set_job_approval(id, true).map_err(internal)?;
-            self.db.set_job_status(id, "queued").map_err(internal)?;
             self.spawn_job(id.to_string());
-        } else {
-            self.db.set_job_approval(id, false).map_err(internal)?;
-            self.db
-                .finish_job(id, "rejected", None, Some("rejected by approver"), None)
-                .map_err(internal)?;
         }
         self.get_job(id)
     }
@@ -546,7 +556,10 @@ async fn run_job(
             return;
         }
     }
-    let _ = db.mark_job_running(&job_id);
+    if !db.mark_job_running(&job_id).unwrap_or(false) {
+        cleanup(&running);
+        return;
+    }
     let project = job
         .workspace
         .as_deref()
@@ -668,22 +681,26 @@ async fn run_job(
     } else {
         Some(outcome.output.as_str())
     };
-    let _ = db.finish_job(
-        &job_id,
-        &outcome.status,
-        result,
-        outcome.error.as_deref(),
-        outcome.exit_code,
-    );
-    if let Ok(Some(finished)) = db.get_job(&job_id) {
-        engine::record_execution(&db, openkb.as_ref(), &finished).await;
-        notify_job_terminal(
-            &db,
-            telegram.as_ref(),
-            &finished,
-            delivered && outcome.status == "succeeded",
+    let finished_ok = db
+        .finish_running_job(
+            &job_id,
+            &outcome.status,
+            result,
+            outcome.error.as_deref(),
+            outcome.exit_code,
         )
-        .await;
+        .unwrap_or(false);
+    if finished_ok {
+        if let Ok(Some(finished)) = db.get_job(&job_id) {
+            engine::record_execution(&db, openkb.as_ref(), &finished).await;
+            notify_job_terminal(
+                &db,
+                telegram.as_ref(),
+                &finished,
+                delivered && outcome.status == "succeeded",
+            )
+            .await;
+        }
     }
     cleanup(&running);
 }

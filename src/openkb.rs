@@ -54,11 +54,15 @@ impl CliOpenKb {
     }
 
     async fn run(&self, args: &[String]) -> Result<(bool, String, String), String> {
-        let output = Command::new(&self.bin)
+        let fut = Command::new(&self.bin)
             .args(args)
-            .output()
-            .await
-            .map_err(|e| format!("failed to invoke {}: {e}", self.bin))?;
+            .kill_on_drop(true)
+            .output();
+        let output = match tokio::time::timeout(std::time::Duration::from_secs(30), fut).await {
+            Ok(Ok(output)) => output,
+            Ok(Err(e)) => return Err(format!("failed to invoke {}: {e}", self.bin)),
+            Err(_) => return Err(format!("{} timed out after 30s", self.bin)),
+        };
         Ok((
             output.status.success(),
             String::from_utf8_lossy(&output.stdout).to_string(),

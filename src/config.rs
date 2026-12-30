@@ -114,8 +114,8 @@ fn default_tag_schema() -> Vec<String> {
     [
         "error-pattern*", "auto-rule", "user-preference", "protected", "pinned",
         "skill-draft*", "auto-generated", "reasoning-trace", "event-log", "analysis",
-        "handoff", "snapshot", "onboarding", "project/*", "concept/*", "decision/*",
-        "meta/*", "rule/*", "doc/*",
+        "handoff", "snapshot", "onboarding", "error-event", "auto-captured",
+        "project/*", "concept/*", "decision/*", "meta/*", "rule/*", "doc/*",
     ]
     .iter()
     .map(|s| s.to_string())

@@ -45,6 +45,7 @@ pub fn spawn_scheduler(state: Arc<AppState>) {
 async fn consolidate(state: &AppState) {
     let fut = Command::new(&state.config.openkb_bin)
         .args(["memory", "consolidate", "--json"])
+        .kill_on_drop(true)
         .output();
     match tokio::time::timeout(Duration::from_secs(120), fut).await {
         Ok(Ok(out)) if out.status.success() => {}
@@ -62,7 +63,7 @@ async fn sync_claude_skills(state: &AppState) {
     if !script.exists() {
         return;
     }
-    let fut = Command::new(&script).output();
+    let fut = Command::new(&script).kill_on_drop(true).output();
     match tokio::time::timeout(Duration::from_secs(60), fut).await {
         Ok(Ok(out)) if out.status.success() => {}
         Ok(Ok(out)) => tracing::warn!(

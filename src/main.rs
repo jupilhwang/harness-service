@@ -86,17 +86,17 @@ async fn main() -> Result<()> {
                 .try_init();
             let openkb = Arc::new(CliOpenKb::new(cfg.openkb_bin.clone()));
             let state = build_state(cfg.clone(), openkb).map_err(|e| anyhow::anyhow!(e))?;
-            let recovered = state.gateway.recover_unfinished_telegram_jobs();
-            if recovered > 0 {
-                tracing::info!("recovered {recovered} unfinished Telegram jobs");
-            }
-            telegram::spawn_poller(state.clone());
-            scheduler::spawn_scheduler(state.clone());
-            let app = build_router(state);
+            let app = build_router(state.clone());
             let listener = tokio::net::TcpListener::bind(&cfg.bind)
                 .await
                 .with_context(|| format!("failed to bind {}", cfg.bind))?;
             tracing::info!("harness-service listening on {}", cfg.bind);
+            let recovered = state.gateway.recover_unfinished_telegram_jobs();
+            if recovered > 0 {
+                tracing::info!("recovered {recovered} queued Telegram jobs");
+            }
+            telegram::spawn_poller(state.clone());
+            scheduler::spawn_scheduler(state.clone());
             axum::serve(listener, app).await?;
         }
         Command::Status => {

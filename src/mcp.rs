@@ -254,7 +254,10 @@ pub async fn post_mcp(
     }
 
     let url = state.config.openkb_mcp_url.clone();
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
     let mut session_id = header_str(&headers, "mcp-session-id").map(str::to_string);
     let mut responses: Vec<Value> = vec![];
 
@@ -392,7 +395,10 @@ pub async fn post_mcp(
 }
 
 pub async fn delete_mcp(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
     match forward(
         &client,
         &state.config.openkb_mcp_url,
