@@ -34,3 +34,8 @@
 
 - 실수: 수집(connector/ingestion)과 스킬 loader 같은 수집·적재 기능이 openkb 내부에 남아 있어, 저장·검색·recall 엔진이어야 할 openkb가 harness-service의 정책/소유권 경계를 넘었다.
 - 규칙: 수집·적재·스킬 로딩 정책은 harness-service가 소유하고 openkb에는 저장·검색·recall 엔진만 둔다. 경계 변경 시 `docs/plan.md` 컴포넌트 책임 표와 실제 호출 경로를 대조하고, 필요한 개선은 Hermes Agent 1.1 릴리스의 durable/resume/compaction/plugin/permission 변경도 함께 검토한다.
+
+## 2026-12-30 — 전체 저장소 cargo fmt --all로 무관한 파일까지 재포맷
+
+- 실수: 정리 작업 중 `cargo fmt --all`을 실행해 작업과 무관한 기존 파일들까지 대량 재포맷 diff를 만들었다.
+- 규칙: 수정한 파일에만 rustfmt를 실행하고, 커밋 전 `git diff --stat`/`git status`로 무관한 파일이 섞이지 않았는지 확인한다. 실수로 생긴 재포맷은 `git checkout -- <무관 파일>`로 되돌린 뒤 필요한 수정만 다시 적용한다.
