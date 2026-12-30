@@ -80,6 +80,7 @@ fn next_id(db: &Db) -> Result<u64, String> {
     Ok(next)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn create(
     db: &Db,
     name: String,

@@ -108,7 +108,7 @@ pub fn build_clusters(
             } else {
                 c.tool.trim().to_string()
             };
-            let target = redact(if c.target.trim().is_empty() { "unknown".into() } else { c.target.as_str() });
+            let target = redact(if c.target.trim().is_empty() { "unknown" } else { c.target.as_str() });
             let error = generalize_error(&c.error);
             let rule_id = format!("rule-{}-{}", slug(&tool), slug(&c.key).chars().take(12).collect::<String>());
             let title = format!("Rule draft: {} on {}", tool, target);
@@ -183,7 +183,7 @@ pub fn run(
             &cluster.title,
             &cluster.content,
             &["auto-captured".to_string(), "error-pattern".to_string()],
-            &[cluster.fingerprint.clone()],
+            std::slice::from_ref(&cluster.fingerprint),
         )?;
         state
             .db
