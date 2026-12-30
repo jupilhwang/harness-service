@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -80,6 +80,8 @@ test("buffers on outage and flushes idempotently on recovery", async () => {
   assert.equal(first.delivered, false);
   assert.equal(first.buffered, 1);
   assert.equal(JSON.parse(readFileSync(bufferPath, "utf8"))[0].event_id, "e1");
+  assert.equal(statSync(bufferPath).mode & 0o777, 0o600);
+  assert.equal(statSync(dir).mode & 0o777, 0o700);
 
   // retry while still down keeps single copy (pending = queue + new)
   await client.sendEvents([toolErrorEvent({ eventId: "e2", tool: "bash", error: "y" })]);

@@ -108,3 +108,11 @@
 - [x] 6 trial registry
 - [x] 7 output offload/compaction
 - [x] verification + docs
+
+## 2026-12-30 — Deferred security hardening
+- Baseline: `7cf772c`
+- [x] bind/auth guard + workspace default deny
+- [x] ACP permission auto-allow 제거
+- [x] openkb HTTP auth/CORS
+- [x] TS event queue permissions
+- [x] verification + deploy

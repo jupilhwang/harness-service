@@ -61,17 +61,20 @@ pub fn validate_workspace(config: &Config, workspace: Option<&str>) -> Result<Op
     if !canonical.is_dir() {
         return Err(format!("workspace '{raw}' is not a directory"));
     }
-    if !config.workspace_roots.is_empty() {
-        let allowed = config.workspace_roots.iter().any(|root| {
-            root.canonicalize()
-                .map(|r| canonical.starts_with(&r))
-                .unwrap_or(false)
-        });
-        if !allowed {
-            return Err(format!(
-                "workspace '{raw}' is outside HARNESS_WORKSPACE_ROOTS allowlist"
-            ));
-        }
+    if config.workspace_roots.is_empty() {
+        return Err(
+            "workspace allowlist is not configured (set HARNESS_WORKSPACE_ROOTS)".to_string(),
+        );
+    }
+    let allowed = config.workspace_roots.iter().any(|root| {
+        root.canonicalize()
+            .map(|r| canonical.starts_with(&r))
+            .unwrap_or(false)
+    });
+    if !allowed {
+        return Err(format!(
+            "workspace '{raw}' is outside HARNESS_WORKSPACE_ROOTS allowlist"
+        ));
     }
     Ok(Some(canonical))
 }
@@ -348,6 +351,7 @@ struct AcpRunner {
     lines: tokio::io::Lines<BufReader<ChildStdout>>,
     stderr_buf: std::sync::Arc<std::sync::Mutex<String>>,
     progress: Option<mpsc::UnboundedSender<String>>,
+    allow_permissions: bool,
     text: String,
     text_chars: usize,
     last_progress: Option<tokio::time::Instant>,
@@ -409,31 +413,36 @@ impl AcpRunner {
         if method.is_some() {
             if let Some(id) = msg.get("id") {
                 let result = if method == Some("session/request_permission") {
-                    let opts = msg
-                        .pointer("/params/options")
-                        .and_then(Value::as_array)
-                        .cloned()
-                        .unwrap_or_default();
-                    let chosen = opts
-                        .iter()
-                        .find(|o| {
-                            o.get("kind").and_then(Value::as_str) == Some("allow_once")
-                                || o.get("optionId").and_then(Value::as_str) == Some("allow_once")
-                        })
-                        .or_else(|| {
-                            opts.iter().find(|o| {
-                                o.get("kind")
-                                    .and_then(Value::as_str)
-                                    .map(|k| k.starts_with("allow"))
-                                    .unwrap_or(false)
+                    if !self.allow_permissions {
+                        // Never auto-approve tool permissions from an agent.
+                        serde_json::json!({ "outcome": { "outcome": "cancelled" } })
+                    } else {
+                        let opts = msg
+                            .pointer("/params/options")
+                            .and_then(Value::as_array)
+                            .cloned()
+                            .unwrap_or_default();
+                        let chosen = opts
+                            .iter()
+                            .find(|o| {
+                                o.get("kind").and_then(Value::as_str) == Some("allow_once")
+                                    || o.get("optionId").and_then(Value::as_str)
+                                        == Some("allow_once")
                             })
-                        })
-                        .or_else(|| opts.first());
-                    match chosen.and_then(|o| o.get("optionId")) {
-                        Some(opt_id) => serde_json::json!({
-                            "outcome": { "outcome": "selected", "optionId": opt_id }
-                        }),
-                        None => serde_json::json!({ "outcome": { "outcome": "cancelled" } }),
+                            .or_else(|| {
+                                opts.iter().find(|o| {
+                                    o.get("kind")
+                                        .and_then(Value::as_str)
+                                        .map(|k| k.starts_with("allow"))
+                                        .unwrap_or(false)
+                                })
+                            });
+                        match chosen.and_then(|o| o.get("optionId")) {
+                            Some(opt_id) => serde_json::json!({
+                                "outcome": { "outcome": "selected", "optionId": opt_id }
+                            }),
+                            None => serde_json::json!({ "outcome": { "outcome": "cancelled" } }),
+                        }
                     }
                 } else {
                     self.send(&serde_json::json!({
@@ -566,6 +575,12 @@ async fn run_acp(config: &Config, cwd: &Path, ctx: &ExecContext) -> ExecOutcome 
         .map(str::to_string);
     let prompt = ctx.job.prompt.clone();
     let cwd_str = cwd.to_string_lossy().to_string();
+    let allow_permissions = ctx
+        .job
+        .options
+        .get("acp_permission")
+        .and_then(Value::as_str)
+        .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "allow" | "allow_once"));
     let mut current_session_id = prior_session.clone();
 
     let mut client = AcpRunner {
@@ -573,6 +588,7 @@ async fn run_acp(config: &Config, cwd: &Path, ctx: &ExecContext) -> ExecOutcome 
         lines: BufReader::new(stdout).lines(),
         stderr_buf,
         progress: ctx.progress.clone(),
+        allow_permissions,
         text: String::new(),
         text_chars: 0,
         last_progress: None,

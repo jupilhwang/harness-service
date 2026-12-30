@@ -5,7 +5,7 @@
  * POST /v1/events and buffered to disk when the service is unavailable;
  * the next call flushes them in order (idempotent by event_id).
  */
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { homedir } from "node:os";
 import { randomUUID } from "node:crypto";
@@ -163,13 +163,15 @@ export class HarnessServiceClient {
   }
 
   private withQueueLock<T>(fn: () => T): T {
-    mkdirSync(dirname(this.bufferPath), { recursive: true });
+    const queueDir = dirname(this.bufferPath);
+    mkdirSync(queueDir, { recursive: true, mode: 0o700 });
+    try { chmodSync(queueDir, 0o700); } catch {}
     const lockPath = `${this.bufferPath}.lock`;
     const wait = new Int32Array(new SharedArrayBuffer(4));
     const deadline = Date.now() + 5000;
     for (;;) {
       try {
-        mkdirSync(lockPath);
+        mkdirSync(lockPath, { mode: 0o700 });
         break;
       } catch (err) {
         if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
@@ -209,10 +211,12 @@ export class HarnessServiceClient {
   }
 
   private writeQueueUnlocked(events: HarnessEvent[]): void {
-    mkdirSync(dirname(this.bufferPath), { recursive: true });
+    const queueDir = dirname(this.bufferPath);
+    mkdirSync(queueDir, { recursive: true, mode: 0o700 });
     const tmp = `${this.bufferPath}.${process.pid}.${randomUUID()}.tmp`;
-    writeFileSync(tmp, JSON.stringify(events));
+    writeFileSync(tmp, JSON.stringify(events), { mode: 0o600 });
     renameSync(tmp, this.bufferPath);
+    try { chmodSync(this.bufferPath, 0o600); } catch {}
   }
 
   private readQueue(): HarnessEvent[] {

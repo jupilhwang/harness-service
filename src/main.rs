@@ -84,6 +84,7 @@ async fn main() -> Result<()> {
             let _ = tracing_subscriber::fmt()
                 .with_env_filter(EnvFilter::new(filter))
                 .try_init();
+            cfg.ensure_bind_safe().map_err(|e| anyhow::anyhow!(e))?;
             let openkb = Arc::new(CliOpenKb::new(cfg.openkb_bin.clone()));
             let state = build_state(cfg.clone(), openkb).map_err(|e| anyhow::anyhow!(e))?;
             let app = build_router(state.clone());

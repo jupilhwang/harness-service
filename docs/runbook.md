@@ -173,3 +173,11 @@ UpNote는 클라우드 노트 앱이므로 openkb처럼 로컬 Markdown 백링�
 - Adapter는 `/v1/adapters/capabilities`에 7개 capability를 등록해야 하며, 요청한 규칙에 필요한 capability가 없으면 `/v1/adapters/activate`와 `/v1/hooks`가 409로 fail-closed 한다.
 - `POST /v1/mining/run`은 기본 dry-run이며 `apply: true`일 때만 redacted/generalized note draft를 생성한다. 초안은 기존 note draft 승인 절차로 검토한다.
 - `POST /v1/maintenance/compact`와 스케줄러는 recall cache, 오래된 job log/event, 오래된 offload 파일을 정리한다.
+
+## Security guardrails (2026-12-30)
+
+- `HARNESS_BIND` must be loopback (`127.x`, `localhost`, `::1`) unless `HARNESS_API_TOKEN` is set; non-loopback without a token fails startup.
+- `HARNESS_WORKSPACE_ROOTS` is a required allowlist for executor workspaces. If unset it defaults to `$HOME`; empty allowlists reject workspace jobs.
+- ACP permission requests are cancelled by default. Only jobs with explicit option `"acp_permission": "allow_once"` (or `"allow"`) may select an allow option.
+- openkb HTTP binds `127.0.0.1` only, sends no wildcard CORS headers, and optionally requires `Authorization: Bearer <OPENKB_HTTP_TOKEN>` or `x-api-token` when `OPENKB_HTTP_TOKEN` is set.
+

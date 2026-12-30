@@ -34,7 +34,7 @@ fn base_config(dir: &std::path::Path) -> Config {
         compute_runtime: "docker".into(),
         compute_image: None,
         compute_network: "none".into(),
-        workspace_roots: vec![],
+        workspace_roots: vec![dir.to_path_buf()],
         max_concurrency: 2,
         job_timeout_secs: 10,
         min_errors: 2,

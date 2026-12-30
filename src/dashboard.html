@@ -194,7 +194,7 @@ function render(d) {
       ["Thresholds", `min_errors ${val(s.min_errors)} · min_skills ${val(s.min_skills)}`],
       ["Scheduler", `${val(s.scheduler_interval_secs)}s`],
       ["Concurrency / timeout", `${val(s.max_concurrency)} · ${val(s.job_timeout_secs)}s`],
-      ["Workspace roots", (s.workspace_roots || []).length ? (s.workspace_roots || []).map(esc).join(", ") : '<span class="muted">all existing dirs</span>'],
+      ["Workspace roots", (s.workspace_roots || []).length ? (s.workspace_roots || []).map(esc).join(", ") : '<span class="muted">deny (not configured)</span>'],
       ["Pending", `rules ${val(s.pending_rules, 0)} · skills ${val(s.pending_skills, 0)} · reviews ${val(s.pending_reviews, 0)} (due ${val(s.due_reviews, 0)})`],
     ])}
   `));

@@ -249,3 +249,13 @@ Added after comparing PathGuided/modulator's rule, harness, and research surface
 - **Output offload** (`src/offload.rs`): large job outputs are written atomically to `HARNESS_OFFLOAD_DIR` and replaced with a bounded head/tail summary + file reference; maintenance/scheduler prune old output files.
 - API routes: `/v1/rules*`, `/v1/adapters/*`, `/v1/hooks`, `/v1/mining/run`, `/v1/trials*`; existing `/v1/maintenance/compact` also reports `outputs_pruned`.
 - Tests: unit tests in new modules + end-to-end API test covering rule trust/evaluate/activation/hook, verification, output offload, mining draft, and trial report.
+
+## Security hardening (2026-12-30)
+
+- Non-loopback `HARNESS_BIND` requires a non-empty `HARNESS_API_TOKEN`; otherwise `serve` refuses to start.
+- Workspace execution is default-deny: `HARNESS_WORKSPACE_ROOTS` must be configured (env default is `$HOME`), and unset/empty roots reject workspace jobs.
+- ACP `session/request_permission` is rejected by default; auto-approval requires explicit job option `acp_permission: "allow_once"` (or `"allow"`).
+- OpenKB HTTP removes wildcard CORS and supports `OPENKB_HTTP_TOKEN` bearer/x-api-token auth while remaining loopback-only.
+- OpenCode adapter event queue directory/lock/file use restrictive permissions (`0700`/`0600`) and atomic writes.
+- PostgreSQL read-only keyword check finding is obsolete: openkb runtime DB ingestion module was removed in `4883a7e`.
+

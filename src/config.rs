@@ -253,7 +253,7 @@ impl Config {
             .unwrap_or_default();
         let workspace_roots = env_nonempty("HARNESS_WORKSPACE_ROOTS")
             .map(|v| v.split(':').map(PathBuf::from).collect())
-            .unwrap_or_default();
+            .unwrap_or_else(|| vec![home_dir()]);
         let dotenv = dotenv_vars();
         let telegram_token =
             env_nonempty("HARNESS_TELEGRAM_TOKEN").or_else(|| dotenv_telegram_token(&dotenv));
@@ -342,6 +342,23 @@ impl Config {
                 .unwrap_or_else(default_relation_schema),
             features: FeatureConfig::from_env(&home, &agents_dir),
         }
+    }
+
+    /// Refuse to expose the unauthenticated API on a non-loopback address.
+    pub fn ensure_bind_safe(&self) -> Result<(), String> {
+        let host = self
+            .bind
+            .rsplit_once(':')
+            .map(|(h, _)| h.trim().trim_matches(|c| c == '[' || c == ']'))
+            .unwrap_or("");
+        let loopback = matches!(host, "localhost" | "::1") || host.starts_with("127.");
+        if !loopback && self.api_token.as_deref().unwrap_or("").trim().is_empty() {
+            return Err(format!(
+                "refusing non-loopback bind '{}' without HARNESS_API_TOKEN",
+                self.bind
+            ));
+        }
+        Ok(())
     }
 
     pub fn rules_file(&self) -> PathBuf {
