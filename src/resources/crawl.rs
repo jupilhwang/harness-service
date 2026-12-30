@@ -66,6 +66,7 @@ pub struct CrawlState {
     pub pages: HashMap<String, PageMeta>,
 }
 
+#[allow(dead_code)] // counters are asserted by connector tests only
 pub struct CrawlSiteResult {
     pub record: ResourceRecord,
     pub written: usize,
