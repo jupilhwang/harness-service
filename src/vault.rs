@@ -781,6 +781,8 @@ mod tests {
             note_writeback_dir: dir.join("notes"),
             vault_tag_schema: vec!["project/*".into(), "auto-rule".into()],
             vault_relation_schema: vec!["mentions".into(), "links_to".into(), "pending_reference".into()],
+
+            features: crate::config::FeatureConfig::for_dir(dir),
         }
     }
 

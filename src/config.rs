@@ -37,6 +37,66 @@ pub struct Config {
     pub note_writeback_dir: PathBuf,
     pub vault_tag_schema: Vec<String>,
     pub vault_relation_schema: Vec<String>,
+    pub features: FeatureConfig,
+}
+
+#[derive(Clone, Debug)]
+pub struct FeatureConfig {
+    pub collector_root: std::path::PathBuf,
+    pub plugins_dir: std::path::PathBuf,
+    pub approval_policy_json: String,
+    pub default_max_attempts: u32,
+    pub retry_backoff_secs: u64,
+    pub recall_cache_ttl_secs: u64,
+    pub maintenance_retention_days: u64,
+    pub revoked_skills: Vec<String>,
+}
+
+impl FeatureConfig {
+    pub fn for_dir(dir: &std::path::Path) -> Self {
+        Self {
+            collector_root: dir.join("vfs"),
+            plugins_dir: dir.join("plugins"),
+            approval_policy_json: "[]".to_string(),
+            default_max_attempts: 3,
+            retry_backoff_secs: 30,
+            recall_cache_ttl_secs: 300,
+            maintenance_retention_days: 30,
+            revoked_skills: Vec::new(),
+        }
+    }
+
+    fn from_env(home: &std::path::Path, agents_dir: &std::path::Path) -> Self {
+        let split_list = |raw: Option<String>| -> Vec<String> {
+            raw.unwrap_or_default()
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect()
+        };
+        Self {
+            collector_root: env_nonempty("HARNESS_COLLECTOR_ROOT")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| home.join(".cache/openkb/vfs")),
+            plugins_dir: env_nonempty("HARNESS_PLUGINS_DIR")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| agents_dir.join("plugins")),
+            approval_policy_json: env_nonempty("HARNESS_APPROVAL_POLICY_JSON")
+                .unwrap_or_else(|| "[]".to_string()),
+            default_max_attempts: env_parse("HARNESS_DEFAULT_MAX_ATTEMPTS", 3u32).max(1),
+            retry_backoff_secs: env_parse("HARNESS_RETRY_BACKOFF_SECS", 30u64),
+            recall_cache_ttl_secs: env_parse("HARNESS_RECALL_CACHE_TTL_SECS", 300u64),
+            maintenance_retention_days: env_parse("HARNESS_MAINTENANCE_RETENTION_DAYS", 30u64),
+            revoked_skills: split_list(env_nonempty("HARNESS_REVOKED_SKILLS")),
+        }
+    }
+}
+
+fn env_parse<T: std::str::FromStr>(key: &str, default: T) -> T {
+    env_nonempty(key)
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
 }
 
 fn env_nonempty(key: &str) -> Option<String> {
@@ -101,7 +161,6 @@ fn dotenv_vars() -> Vec<(String, String)> {
         .unwrap_or_default()
 }
 
-
 fn split_schema(raw: &str) -> Vec<String> {
     raw.split(',')
         .map(str::trim)
@@ -112,10 +171,27 @@ fn split_schema(raw: &str) -> Vec<String> {
 
 fn default_tag_schema() -> Vec<String> {
     [
-        "error-pattern*", "auto-rule", "user-preference", "protected", "pinned",
-        "skill-draft*", "auto-generated", "reasoning-trace", "event-log", "analysis",
-        "handoff", "snapshot", "onboarding", "error-event", "auto-captured",
-        "project/*", "concept/*", "decision/*", "meta/*", "rule/*", "doc/*",
+        "error-pattern*",
+        "auto-rule",
+        "user-preference",
+        "protected",
+        "pinned",
+        "skill-draft*",
+        "auto-generated",
+        "reasoning-trace",
+        "event-log",
+        "analysis",
+        "handoff",
+        "snapshot",
+        "onboarding",
+        "error-event",
+        "auto-captured",
+        "project/*",
+        "concept/*",
+        "decision/*",
+        "meta/*",
+        "rule/*",
+        "doc/*",
     ]
     .iter()
     .map(|s| s.to_string())
@@ -124,9 +200,20 @@ fn default_tag_schema() -> Vec<String> {
 
 fn default_relation_schema() -> Vec<String> {
     [
-        "evidenced_by", "derived_from", "applies_to", "prevents", "supersedes",
-        "related", "references", "links_to", "mentions", "possible_duplicate",
-        "not_duplicate", "superseded_by", "pending_reference", "merged_from",
+        "evidenced_by",
+        "derived_from",
+        "applies_to",
+        "prevents",
+        "supersedes",
+        "related",
+        "references",
+        "links_to",
+        "mentions",
+        "possible_duplicate",
+        "not_duplicate",
+        "superseded_by",
+        "pending_reference",
+        "merged_from",
     ]
     .iter()
     .map(|s| s.to_string())
@@ -153,12 +240,12 @@ impl Config {
             .map(|v| v.split(':').map(PathBuf::from).collect())
             .unwrap_or_default();
         let dotenv = dotenv_vars();
-        let telegram_token = env_nonempty("HARNESS_TELEGRAM_TOKEN")
-            .or_else(|| dotenv_telegram_token(&dotenv));
+        let telegram_token =
+            env_nonempty("HARNESS_TELEGRAM_TOKEN").or_else(|| dotenv_telegram_token(&dotenv));
         Self {
             bind: env_nonempty("HARNESS_BIND").unwrap_or_else(|| "127.0.0.1:7788".to_string()),
             state_db,
-            agents_dir,
+            agents_dir: agents_dir.clone(),
             openkb_bin: env_nonempty("HARNESS_OPENKB_BIN").unwrap_or_else(|| "openkb".to_string()),
             openkb_mcp_url: env_nonempty("HARNESS_OPENKB_MCP_URL")
                 .unwrap_or_else(|| "http://127.0.0.1:7777/mcp".to_string()),
@@ -238,6 +325,7 @@ impl Config {
             vault_relation_schema: env_nonempty("HARNESS_VAULT_RELATION_SCHEMA")
                 .map(|v| split_schema(&v))
                 .unwrap_or_else(default_relation_schema),
+            features: FeatureConfig::from_env(&home, &agents_dir),
         }
     }
 

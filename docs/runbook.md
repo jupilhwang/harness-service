@@ -34,7 +34,7 @@
 | `HARNESS_OPENKB_MEMORY_DB` | `~/.cache/openkb/memory.sqlite` | vault lint/recall용 openkb 메모리·문서 그래프 DB (read-only) |
 | `HARNESS_OPENKB_DOC_DB` | `~/.cache/openkb/index.sqlite` | vault lint 문서 수 확인용 openkb 인덱스 DB (read-only) |
 | `HARNESS_VAULT_LINT_INTERVAL_SECS` | `604800` | 주간 vault lint/triage 실행 간격(초), `0`이면 비활성 |
-| `HARNESS_UPNOTE_REFRESH_INTERVAL_SECS` | `3600` | openkb `workspace --action refresh` 실행 간격(초), `0`이면 비활성 |
+| `HARNESS_UPNOTE_REFRESH_INTERVAL_SECS` | `3600` | harness collector의 UpNote refresh 실행 간격(초), `0`이면 비활성 |
 | `HARNESS_NOTE_WRITEBACK_DIR` | `~/.cache/openkb/vfs/resources/notes` | 승인된 note draft를 Markdown으로 기록할 경로 |
 | `HARNESS_VAULT_TAG_SCHEMA` | 내장 허용 목록 | 쉼표 구분 태그 allowlist/prefix(`project/*`, `*`) |
 | `HARNESS_VAULT_RELATION_SCHEMA` | 내장 허용 목록 | 쉼표 구분 relation allowlist/prefix |
@@ -103,13 +103,13 @@
 - 만료 리뷰 Telegram 알림 (중복 방지)
 - `openkb memory consolidate --json`
 - `~/.agents/bin/sync-claude-skills.sh`
-- 주기적 `openkb workspace --action refresh` (UpNote/openkb freshness; `HARNESS_UPNOTE_REFRESH_INTERVAL_SECS`)
+- 주기적 harness collector refresh (`/v1/collector/refresh`, UpNote/openkb VFS freshness; `HARNESS_UPNOTE_REFRESH_INTERVAL_SECS`)
 - 주간 vault lint (`openkb` 문서 그래프 + 메모리 그래프의 pending/forward ref, orphan docs, duplicate titles, expired verify_by, tag/relation schema violation 점검 → kv 저장 + Telegram 요약)
 - 승격된 rule/skill은 `note_drafts`에 승인 대기 초안으로 기록되며 `POST /v1/notes/drafts/{id}/approve` 시 `HARNESS_NOTE_WRITEBACK_DIR`에 frontmatter Markdown으로 기록
 
 ## UpNote / 로컬 지식 그래프 경계
 
-UpNote는 클라우드 노트 앱이므로 openkb처럼 로컬 Markdown 백링크 그래프를 직접 양방향 편집하지 않는다. 현재 `openkb` UpNote connector는 원본을 VFS로 수집하는 **읽기 소스**이고, harness-service의 note write-back은 `HARNESS_NOTE_WRITEBACK_DIR`(기본 openkb VFS `resources/notes`)에 로컬 mirror를 만든다. UpNote로 다시 반영하려면 승인된 Markdown을 UpNote import 또는 별도 exporter로 옮긴다. 장기적으로는 중요 노트를 openkb VFS Markdown을 canonical로 두고 UpNote는 capture 소스로 유지하는 구성을 권장한다.
+UpNote는 클라우드 노트 앱이므로 openkb처럼 로컬 Markdown 백링크 그래프를 직접 양방향 편집하지 않는다. 현재 harness-service collector의 UpNote connector는 원본을 openkb VFS로 수집하는 **읽기 소스**이고, harness-service의 note write-back은 `HARNESS_NOTE_WRITEBACK_DIR`(기본 openkb VFS `resources/notes`)에 로컬 mirror를 만든다. UpNote로 다시 반영하려면 승인된 Markdown을 UpNote import 또는 별도 exporter로 옮긴다. 장기적으로는 중요 노트를 openkb VFS Markdown을 canonical로 두고 UpNote는 capture 소스로 유지하는 구성을 권장한다.
 
 이관 순서:
 1. 서비스 `serve`를 launchd에 등록한다 (`deploy/com.jhwang.harness-service.plist.example` 참고).
@@ -124,7 +124,7 @@ UpNote는 클라우드 노트 앱이므로 openkb처럼 로컬 Markdown 백링�
 - 실행 wrapper: `~/.config/harness-service/run.sh`, 환경 파일: `~/.config/harness-service/env` (chmod 600).
 - 상태 DB: `~/.local/state/harness-service/state.sqlite3`.
 - OpenCode adapter 활성화 플래그: `~/.config/harness-service/enabled` (파일이 있으면 플러그인이 `http://127.0.0.1:7788`으로 이벤트 전송; 필요 시 `~/.config/harness-service/token`에 API 토큰).
-- 운영 확인(2026-12-26): `enabled` 파일 존재 및 최근 이벤트(`tool-call`/`session-end`/`tool-error`/`session-start`)가 harness DB에 적재됨을 확인. `HARNESS_RECALL_INJECT`는 미설정(꺼짐). `com.openkb.serve`도 2026-12-26 패치 바이너리로 재시작해 harness `/mcp` `workspace` skills/skill 조회로 `~/.agents/skills` 목록/로드 확인.
+- 운영 확인(2026-12-26): `enabled` 파일 존재 및 최근 이벤트(`tool-call`/`session-end`/`tool-error`/`session-start`)가 harness DB에 적재됨을 확인. `HARNESS_RECALL_INJECT`는 미설정(꺼짐). `com.openkb.serve`는 저장·검색·recall 엔진으로만 유지하며, 스킬 로더/커넥터는 harness-service(`/v1/skills`, `/v1/collector/*`)가 담당한다.
 - recall 주입 검증(2026-12-29): `HARNESS_RECALL_INJECT=1 opencode run --standalone` 세션 export에서 `<openkb-context>` 주입(Reasoning Traces/Error Prevention Rules, 2,459자)을 확인했고, 미설정 세션은 주입되지 않음을 확인. 기본값은 꺼짐 유지.
 - OpenCode MCP 등록: `~/.config/opencode/opencode.jsonc`의 `mcp.harness-service` = `http://127.0.0.1:7788/mcp` (openkb MCP 직접 등록 제거). `HARNESS_API_TOKEN` 설정 시 MCP 요청에도 `Authorization: Bearer` 헤더 필요.
 - Claude/Codex MCP 등록: `~/.claude/settings.json`, `~/.claude/plugins/openkb/.mcp.json`, `~/.codex/config.toml` 모두 `harness-service` = `http://127.0.0.1:7788/mcp`. Claude openkb plugin hook의 직접 openkb 호출은 제거(recall은 `HARNESS_RECALL_INJECT=1`일 때만 서비스 경유).
@@ -141,3 +141,10 @@ UpNote는 클라우드 노트 앱이므로 openkb처럼 로컬 Markdown 백링�
 - 서비스 상태 백업: `sqlite3 ~/.local/state/harness-service/state.sqlite3 ".backup state.bak.sqlite3"` (WAL 모드). openkb memory는 `OPENKB_CACHE_DIR`(기본 `~/.cache/openkb`) 백업.
 - 자동 생성 규칙/스킬은 `verify_by`와 `pending` outcome을 가지며 리뷰 없이 삭제/덮어쓰지 않는다. 기존 `SKILL.md`와 `AGENTS.md` 마커 밖 내용은 보존한다.
 - 시크릿은 환경 변수로만 전달하고 로그/알림에 남기지 않는다.
+
+## Collector/Loader와 스킬 경계 (2026-12-30)
+
+- openkb의 `workspace ingest/refresh/skills/skill/skill_search`, `openkb add`/`ingest`, MCP `openkb_add`는 폐기 예정이며 harness-service로 이동 안내 오류를 반환한다.
+- 수집/커넥터/플러그인/VFS: `HARNESS_COLLECTOR_ROOT`(기본 openkb VFS), `/v1/collector/ingest`, `/v1/collector/resources`, `/v1/collector/refresh`.
+- 스킬 로더/검증/철회: `HARNESS_AGENTS_DIR/skills`, `/v1/skills`, `/v1/skills/validate`, `/v1/skills/{name}/revoke`; scheduler가 주기적으로 무효 스킬을 `.quarantine`으로 격리한다.
+- 승인 정책: `HARNESS_APPROVAL_POLICY_JSON` 또는 `/v1/policy`; durable 재시도는 job 옵션 `durable:true`,`max_attempts`, 재시도 backoff `HARNESS_RETRY_BACKOFF_SECS`; recall 캐시 `HARNESS_RECALL_CACHE_TTL_SECS`.

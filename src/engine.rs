@@ -88,7 +88,11 @@ fn event_text(ev: &EventInput) -> String {
         .or_else(|| {
             ev.payload
                 .as_ref()
-                .and_then(|p| p.get("content").or_else(|| p.get("error")).or_else(|| p.get("text")))
+                .and_then(|p| {
+                    p.get("content")
+                        .or_else(|| p.get("error"))
+                        .or_else(|| p.get("text"))
+                })
                 .and_then(Value::as_str)
                 .map(str::to_string)
         })
@@ -177,7 +181,8 @@ pub async fn ingest_events(state: &AppState, events: Vec<EventInput>) -> EventsR
         {
             Ok(_) => {}
             Err(err) => {
-                resp.errors.push(format!("{}: db error: {err}", ev.event_id));
+                resp.errors
+                    .push(format!("{}: db error: {err}", ev.event_id));
                 continue;
             }
         }
@@ -188,7 +193,8 @@ pub async fn ingest_events(state: &AppState, events: Vec<EventInput>) -> EventsR
                 continue;
             }
             Err(err) => {
-                resp.errors.push(format!("{}: db claim error: {err}", ev.event_id));
+                resp.errors
+                    .push(format!("{}: db claim error: {err}", ev.event_id));
                 continue;
             }
         }
@@ -196,7 +202,8 @@ pub async fn ingest_events(state: &AppState, events: Vec<EventInput>) -> EventsR
             Ok(()) => {
                 if let Err(err) = state.db.mark_event_processed(&ev.event_id) {
                     let _ = state.db.release_event_claim(&ev.event_id);
-                    resp.errors.push(format!("{}: db complete error: {err}", ev.event_id));
+                    resp.errors
+                        .push(format!("{}: db complete error: {err}", ev.event_id));
                     continue;
                 }
                 resp.processed += 1;
@@ -303,7 +310,10 @@ async fn process_event(state: &AppState, ev: &EventInput) -> Result<(), String> 
                 return Ok(());
             };
             if session.tool_calls == 0 && ev.tools.is_empty() {
-                state.db.delete_session(&session_id).map_err(|e| e.to_string())?;
+                state
+                    .db
+                    .delete_session(&session_id)
+                    .map_err(|e| e.to_string())?;
                 return Ok(());
             }
             let mut tools = session.tools.clone();
@@ -367,7 +377,10 @@ async fn process_event(state: &AppState, ev: &EventInput) -> Result<(), String> 
                     &strategy,
                 )
                 .map_err(|e| format!("db counter error: {e}"))?;
-            state.db.delete_session(&session_id).map_err(|e| e.to_string())?;
+            state
+                .db
+                .delete_session(&session_id)
+                .map_err(|e| e.to_string())?;
             Ok(())
         }
         other => Err(format!("unknown event type '{other}'")),
@@ -518,17 +531,16 @@ pub async fn run_improve(state: &AppState, apply: bool) -> Result<ImproveReport,
         let content_hash = hash16(&content);
         let existing = state.db.get_promotion(&label).map_err(|e| e.to_string())?;
         let prior_baseline = state.db.get_baseline(&label).unwrap_or(None);
-        let unchanged = existing.as_ref().and_then(|p| p.detail.as_deref()).is_some_and(|d| d == content_hash);
+        let unchanged = existing
+            .as_ref()
+            .and_then(|p| p.detail.as_deref())
+            .is_some_and(|d| d == content_hash);
         let existing_outcome = existing.as_ref().and_then(|p| p.outcome.as_deref());
         let settled_rule = matches!(existing_outcome, Some("confirmed" | "passed" | "refuted"));
         let mut written = false;
         if apply && !settled_rule && !unchanged {
-            let related_to = evidence_links(
-                &state.db,
-                "error_fingerprint",
-                &group.key,
-                "evidenced_by",
-            );
+            let related_to =
+                evidence_links(&state.db, "error_fingerprint", &group.key, "evidenced_by");
             let block = NewBlock {
                 label: label.clone(),
                 content: content.clone(),
@@ -576,7 +588,9 @@ pub async fn run_improve(state: &AppState, apply: bool) -> Result<ImproveReport,
                     written = true;
                 }
                 Err(err) => {
-                    report.errors.push(format!("rule {label} openkb write failed: {err}"));
+                    report
+                        .errors
+                        .push(format!("rule {label} openkb write failed: {err}"));
                     continue;
                 }
             }
@@ -621,7 +635,10 @@ pub async fn run_improve(state: &AppState, apply: bool) -> Result<ImproveReport,
         .db
         .counters("task_trace")
         .map_err(|e| format!("db error: {e}"))?;
-    for group in trace_counters.into_iter().filter(|c| c.successes >= min_skills) {
+    for group in trace_counters
+        .into_iter()
+        .filter(|c| c.successes >= min_skills)
+    {
         let signature = group.key.clone();
         let slug = artifact::skill_slug(&signature);
         let label = format!("SkillDraft_{slug}");
@@ -658,11 +675,11 @@ pub async fn run_improve(state: &AppState, apply: bool) -> Result<ImproveReport,
         let skills_dir = state.config.skills_dir();
         let path = skills_dir.join(&slug).join("SKILL.md");
         if let Some(promotion) = existing.as_ref() {
-                if promotion.kind == "skill" && promotion.key != signature {
-                    let _ = state.db.set_promotion_key(&label, &signature);
-                }
+            if promotion.kind == "skill" && promotion.key != signature {
+                let _ = state.db.set_promotion_key(&label, &signature);
             }
-            if existing.is_some() {
+        }
+        if existing.is_some() {
             candidate.path = Some(path.to_string_lossy().to_string());
             report.skills.push(candidate);
             continue;
@@ -690,14 +707,12 @@ pub async fn run_improve(state: &AppState, apply: bool) -> Result<ImproveReport,
                     candidate.path = Some(path.to_string_lossy().to_string());
                     let block_content = format!(
                         "Auto-drafted skill '{}' from {} successful trace(s) for task: {}.",
-                        slug, group.successes, one_line(&signature, 160)
+                        slug,
+                        group.successes,
+                        one_line(&signature, 160)
                     );
-                    let related_to = evidence_links(
-                        &state.db,
-                        "task_trace",
-                        &signature,
-                        "derived_from",
-                    );
+                    let related_to =
+                        evidence_links(&state.db, "task_trace", &signature, "derived_from");
                     let block = NewBlock {
                         label: label.clone(),
                         content: block_content.clone(),
@@ -722,9 +737,10 @@ pub async fn run_improve(state: &AppState, apply: bool) -> Result<ImproveReport,
                                 Some("pending"),
                                 Some(&hash16(&block_content)),
                             );
-                            let _ = state
-                                .db
-                                .ensure_baseline(&label, group.failures, group.successes);
+                            let _ =
+                                state
+                                    .db
+                                    .ensure_baseline(&label, group.failures, group.successes);
                             let _ = state.db.create_review(
                                 "skill",
                                 &label,
@@ -749,7 +765,9 @@ pub async fn run_improve(state: &AppState, apply: bool) -> Result<ImproveReport,
                     candidate.collision = true;
                     candidate.path = Some(path.to_string_lossy().to_string());
                 }
-                Err(err) => report.errors.push(format!("{label}: write skill failed: {err}")),
+                Err(err) => report
+                    .errors
+                    .push(format!("{label}: write skill failed: {err}")),
             }
         }
         report.skills.push(candidate);
@@ -767,7 +785,9 @@ pub async fn run_improve(state: &AppState, apply: bool) -> Result<ImproveReport,
         }
         match artifact::write_rules_section(&state.config.rules_file(), &section) {
             Ok(changed) => report.rules_file_updated = changed,
-            Err(err) => report.errors.push(format!("rules file write failed: {err}")),
+            Err(err) => report
+                .errors
+                .push(format!("rules file write failed: {err}")),
         }
     }
     Ok(report)
@@ -813,7 +833,10 @@ fn apply_recall_cap(mut value: Value, config: &Config) -> (Value, Value) {
         max_section_blocks.min(max_blocks)
     };
     let section_keys: Vec<String> = sections.iter().map(|(key, _)| key.clone()).collect();
-    let mut iterators: Vec<_> = sections.into_iter().map(|(_, blocks)| blocks.into_iter()).collect();
+    let mut iterators: Vec<_> = sections
+        .into_iter()
+        .map(|(_, blocks)| blocks.into_iter())
+        .collect();
     let has_sections = !iterators.is_empty();
 
     let mut selected: Vec<Vec<Value>> = vec![Vec::new(); iterators.len()];
@@ -832,15 +855,18 @@ fn apply_recall_cap(mut value: Value, config: &Config) -> (Value, Value) {
             if served_blocks >= max_blocks {
                 break 'outer;
             }
-            let bounded = block.get("content").and_then(Value::as_str).and_then(|content| {
-                let original = content.chars().count();
-                if original > max_block_chars {
-                    let (truncated, _) = bounded_content(content, max_block_chars);
-                    Some((truncated, original))
-                } else {
-                    None
-                }
-            });
+            let bounded = block
+                .get("content")
+                .and_then(Value::as_str)
+                .and_then(|content| {
+                    let original = content.chars().count();
+                    if original > max_block_chars {
+                        let (truncated, _) = bounded_content(content, max_block_chars);
+                        Some((truncated, original))
+                    } else {
+                        None
+                    }
+                });
             let block_truncated = if let Some((content, original)) = bounded {
                 if let Some(obj) = block.as_object_mut() {
                     obj.insert("content".into(), Value::String(content));
@@ -933,14 +959,7 @@ pub async fn recall(
     trigger: &str,
     project: Option<&str>,
 ) -> Result<Value, String> {
-    recall_with_context(
-        &state.db,
-        &state.config,
-        &state.openkb,
-        trigger,
-        project,
-    )
-    .await
+    recall_with_context(&state.db, &state.config, &state.openkb, trigger, project).await
 }
 
 /// Recall from openkb, enforce project scope, and attach the live harness
@@ -952,12 +971,39 @@ pub async fn recall_with_context(
     trigger: &str,
     project: Option<&str>,
 ) -> Result<Value, String> {
-    const TRIGGERS: [&str; 4] = ["session_start", "before_task", "before_delegate", "on_failure"];
+    const TRIGGERS: [&str; 4] = [
+        "session_start",
+        "before_task",
+        "before_delegate",
+        "on_failure",
+    ];
     if !TRIGGERS.contains(&trigger) {
         return Err(format!(
             "invalid trigger '{trigger}', expected one of {}",
             TRIGGERS.join("|")
         ));
+    }
+    let cache_key = format!("recall_cache:{}:{}", trigger, project.unwrap_or("_"));
+    let cache_ttl = config.features.recall_cache_ttl_secs;
+    if cache_ttl > 0 {
+        let now_epoch = chrono::Utc::now().timestamp().max(0) as u64;
+        if let Ok(Some(raw)) = db.kv_get(&cache_key) {
+            if let Ok(cached) = serde_json::from_str::<Value>(&raw) {
+                if cached
+                    .get("expires_at")
+                    .and_then(Value::as_u64)
+                    .is_some_and(|exp| exp > now_epoch)
+                {
+                    if let Some(payload) = cached
+                        .get("payload_json")
+                        .and_then(Value::as_str)
+                        .and_then(|text| serde_json::from_str::<Value>(text).ok())
+                    {
+                        return Ok(payload);
+                    }
+                }
+            }
+        }
     }
     let mut value = openkb.recall(trigger, project).await?;
     if let Some(project) = project.map(str::trim).filter(|p| !p.is_empty()) {
@@ -1014,10 +1060,8 @@ pub async fn recall_with_context(
         .iter()
         .map(|s| job_status.get(*s).copied().unwrap_or(0))
         .sum::<usize>();
-    let mut ranked_errors: Vec<&Counter> = error_counters
-        .iter()
-        .filter(|c| c.failures > 0)
-        .collect();
+    let mut ranked_errors: Vec<&Counter> =
+        error_counters.iter().filter(|c| c.failures > 0).collect();
     ranked_errors.sort_by(|a, b| b.failures.cmp(&a.failures).then_with(|| a.key.cmp(&b.key)));
     let failure_fingerprints: Vec<&str> = ranked_errors
         .iter()
@@ -1140,6 +1184,16 @@ pub async fn recall_with_context(
             }),
         );
     }
+    if cache_ttl > 0 {
+        let expires_at = chrono::Utc::now().timestamp().max(0) as u64 + cache_ttl;
+        if let Ok(payload_json) = serde_json::to_string(&value) {
+            let wrapper = serde_json::json!({
+                "expires_at": expires_at,
+                "payload_json": payload_json,
+            });
+            let _ = db.kv_set(&cache_key, &wrapper.to_string());
+        }
+    }
     Ok(value)
 }
 
@@ -1208,7 +1262,9 @@ pub async fn auto_verify_due(state: &AppState) -> VerifyReport {
                 if failures <= baseline_failures {
                     (
                         "confirmed",
-                        format!("error failures stayed at {failures} (baseline {baseline_failures})"),
+                        format!(
+                            "error failures stayed at {failures} (baseline {baseline_failures})"
+                        ),
                     )
                 } else {
                     (
@@ -1218,7 +1274,8 @@ pub async fn auto_verify_due(state: &AppState) -> VerifyReport {
                 }
             }
             "skill" => {
-                let Some(counter) = task_trace_counter_for(&state.db, &label, &promotion.key) else {
+                let Some(counter) = task_trace_counter_for(&state.db, &label, &promotion.key)
+                else {
                     report.skipped += 1;
                     continue;
                 };
@@ -1229,14 +1286,14 @@ pub async fn auto_verify_due(state: &AppState) -> VerifyReport {
                 if successes > baseline_successes {
                     (
                         "confirmed",
-                        format!(
-                            "task successes rose from {baseline_successes} to {successes}"
-                        ),
+                        format!("task successes rose from {baseline_successes} to {successes}"),
                     )
                 } else {
                     (
                         "refuted",
-                        format!("task successes stayed at {successes} (baseline {baseline_successes})"),
+                        format!(
+                            "task successes stayed at {successes} (baseline {baseline_successes})"
+                        ),
                     )
                 }
             }
@@ -1281,12 +1338,7 @@ pub async fn record_execution(db: &Db, openkb: &dyn OpenKb, job: &Job) {
     let strategy = format!("Executed via {} executor", job.executor);
     let project = project_from_workspace(job.workspace.as_deref());
     let label = format!("ReasoningTrace_job_{}", safe_token(&job.id, 24));
-    if let Err(err) = db.bump_trace_counter(
-        &signature,
-        success,
-        &job.executor,
-        &strategy,
-    ) {
+    if let Err(err) = db.bump_trace_counter(&signature, success, &job.executor, &strategy) {
         tracing::warn!("[gateway] trace counter failed for {}: {err}", job.id);
     }
     let content = serde_json::json!({
@@ -1352,7 +1404,10 @@ pub async fn record_execution(db: &Db, openkb: &dyn OpenKb, job: &Job) {
                 "at": now_rfc3339(),
             })
             .to_string(),
-            description: Some(format!("Auto-captured failure in {}", one_line(&job.executor, 60))),
+            description: Some(format!(
+                "Auto-captured failure in {}",
+                one_line(&job.executor, 60)
+            )),
             tags: vec!["error-event".into(), "auto-captured".into()],
             importance: 0.6,
             memory_type: "error-event".into(),
@@ -1443,24 +1498,45 @@ pub fn status(state: &AppState) -> Result<StatusResponse, String> {
         state.db.status_counts().map_err(|e| e.to_string())?;
     let min_errors = state.config.min_errors;
     let min_skills = state.config.min_skills;
-    let error_counters = state.db.counters("error_fingerprint").map_err(|e| e.to_string())?;
+    let error_counters = state
+        .db
+        .counters("error_fingerprint")
+        .map_err(|e| e.to_string())?;
     let trace_counters = state.db.counters("task_trace").map_err(|e| e.to_string())?;
     let mut pending_rules = 0;
     for c in error_counters.iter().filter(|c| c.failures >= min_errors) {
         let label = format!("ErrorPattern_Auto_{}", sanitize_fingerprint(&c.key));
-        if state.db.get_promotion(&label).map_err(|e| e.to_string())?.is_none() {
+        if state
+            .db
+            .get_promotion(&label)
+            .map_err(|e| e.to_string())?
+            .is_none()
+        {
             pending_rules += 1;
         }
     }
     let mut pending_skills = 0;
     for c in trace_counters.iter().filter(|c| c.successes >= min_skills) {
         let label = format!("SkillDraft_{}", artifact::skill_slug(&c.key));
-        if state.db.get_promotion(&label).map_err(|e| e.to_string())?.is_none() {
+        if state
+            .db
+            .get_promotion(&label)
+            .map_err(|e| e.to_string())?
+            .is_none()
+        {
             pending_skills += 1;
         }
     }
-    let pending_reviews = state.db.list_reviews("pending").map_err(|e| e.to_string())?.len();
-    let due_reviews = state.db.list_reviews("due").map_err(|e| e.to_string())?.len();
+    let pending_reviews = state
+        .db
+        .list_reviews("pending")
+        .map_err(|e| e.to_string())?
+        .len();
+    let due_reviews = state
+        .db
+        .list_reviews("due")
+        .map_err(|e| e.to_string())?
+        .len();
     let jobs = state.db.job_status_counts().map_err(|e| e.to_string())?;
     let recent_events = state.db.recent_events(10).map_err(|e| e.to_string())?;
     Ok(StatusResponse {
@@ -1501,9 +1577,7 @@ pub async fn notify_due_reviews(state: &AppState) {
             )
             .unwrap_or(false);
         if inserted {
-            if let (Some(tg), Some(chat_id)) =
-                (&state.telegram, state.config.telegram_chat_id)
-            {
+            if let (Some(tg), Some(chat_id)) = (&state.telegram, state.config.telegram_chat_id) {
                 if let Err(err) = tg.send_message(chat_id, &text).await {
                     tracing::warn!("[review] telegram notify failed: {err}");
                 }

@@ -1,0 +1,116 @@
+#!/usr/bin/env python3
+"""openkb external connector plugin for local file:// URIs.
+
+Reads one openkb connector request JSON from stdin and writes NDJSON events
+(file/delete/meta) to stdout. Supports a single file or a directory tree.
+"""
+
+import base64
+import hashlib
+import json
+import os
+import sys
+from pathlib import Path
+from urllib.parse import unquote
+
+
+def emit(event):
+    sys.stdout.write(json.dumps(event, ensure_ascii=False) + "\n")
+
+
+def parse_file_uri(source):
+    if not source.startswith("file://"):
+        raise ValueError(f"expected a file:// URI, got: {source!r}")
+    rest = source[len("file://") :]
+    if rest.startswith("localhost/"):
+        rest = rest[len("localhost") :]
+    path = unquote(rest)
+    if not path:
+        raise ValueError("file:// URI path is empty")
+    return Path(path)
+
+
+def is_excluded(name, excludes):
+    return name == ".git" or name in excludes
+
+
+def collect_entries(root, excludes):
+    if root.is_file():
+        return [(root.name, root)]
+    if not root.is_dir():
+        raise ValueError(f"path not found: {root}")
+
+    entries = []
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        base = Path(dirpath)
+        dirnames[:] = sorted(
+            name
+            for name in dirnames
+            if not is_excluded(name, excludes) and not (base / name).is_symlink()
+        )
+        for name in sorted(filenames):
+            if is_excluded(name, excludes):
+                continue
+            full = base / name
+            if full.is_symlink() or not full.is_file():
+                continue
+            entries.append((full.relative_to(root).as_posix(), full))
+    return entries
+
+
+def main():
+    request = json.load(sys.stdin)
+    source = request.get("source") or ""
+    root = parse_file_uri(source)
+    options = request.get("options") or {}
+    raw_excludes = options.get("exclude") or []
+    excludes = {x for x in raw_excludes if isinstance(x, str)}
+
+    entries = collect_entries(root, excludes)
+    current = [rel for rel, _ in entries]
+
+    previous = request.get("previous") or {}
+    state = previous.get("state") or {}
+    previous_paths = state.get("paths") if isinstance(state, dict) else []
+    if not isinstance(previous_paths, list):
+        previous_paths = []
+    previous_set = {p for p in previous_paths if isinstance(p, str)}
+    for removed in sorted(previous_set - set(current)):
+        emit({"type": "delete", "path": removed})
+
+    digest = hashlib.sha256()
+    for rel, full in entries:
+        data = full.read_bytes()
+        digest.update(rel.encode("utf-8"))
+        digest.update(b"\0")
+        digest.update(data)
+        digest.update(b"\0")
+        try:
+            text = data.decode("utf-8")
+            if "\x00" in text:
+                raise UnicodeDecodeError("utf-8", data, 0, 1, "NUL in text")
+            event = {"type": "file", "path": rel, "content": text}
+        except UnicodeDecodeError:
+            event = {
+                "type": "file",
+                "path": rel,
+                "content_base64": base64.b64encode(data).decode("ascii"),
+            }
+        emit(event)
+
+    emit(
+        {
+            "type": "meta",
+            "kind": "file" if root.is_file() else "dir",
+            "content_hash": digest.hexdigest(),
+            "state": {"paths": current, "root": str(root)},
+        }
+    )
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as exc:
+        print(f"openkb-connector-file: {exc}", file=sys.stderr)
+        sys.exit(1)

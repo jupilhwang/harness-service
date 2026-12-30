@@ -17,8 +17,9 @@ use crate::executors::{
 };
 use crate::notify::{notify_job_terminal, parse_tg_requester, TelegramClient};
 
-static CHAT_LOCKS: std::sync::OnceLock<std::sync::Mutex<HashMap<i64, Arc<tokio::sync::Mutex<()>>>>> =
-    std::sync::OnceLock::new();
+static CHAT_LOCKS: std::sync::OnceLock<
+    std::sync::Mutex<HashMap<i64, Arc<tokio::sync::Mutex<()>>>>,
+> = std::sync::OnceLock::new();
 
 fn chat_lock(chat_id: i64) -> Arc<tokio::sync::Mutex<()>> {
     let map = CHAT_LOCKS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
@@ -64,12 +65,9 @@ async fn update_plain_live(
 ) -> Result<(), String> {
     match *msg_id {
         Some(mid) => tg.edit_message(chat_id, mid, text).await,
-        None => tg
-            .send_message_id(chat_id, text)
-            .await
-            .map(|id| {
-                *msg_id = Some(id);
-            }),
+        None => tg.send_message_id(chat_id, text).await.map(|id| {
+            *msg_id = Some(id);
+        }),
     }
 }
 
@@ -121,7 +119,8 @@ fn spawn_telegram_streamer(
                                         "[telegram-stream] rich draft failed, falling back: {err}"
                                     );
                                     live_mode = TgLiveMode::PlainDraft;
-                                    tg.send_message_draft(chat_id, draft_id, &preview, true).await
+                                    tg.send_message_draft(chat_id, draft_id, &preview, true)
+                                        .await
                                 }
                             }
                         }
@@ -193,7 +192,9 @@ fn spawn_telegram_streamer(
                 }
             }
         } else if let Err(err) = tg.send_rich_message(chat_id, &text, None).await {
-            tracing::warn!("[telegram-stream] final rich send failed, falling back to plain: {err}");
+            tracing::warn!(
+                "[telegram-stream] final rich send failed, falling back to plain: {err}"
+            );
             if tg.send_message(chat_id, &text).await.is_err() {
                 ok = false;
             }
@@ -301,13 +302,21 @@ impl Gateway {
         if workspace.is_some() {
             validate_workspace(&self.config, workspace.as_deref()).map_err(|e| (400, e))?;
         }
-        let executor = match req.executor.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let executor = match req
+            .executor
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             Some(name) => {
                 let name = name.to_ascii_lowercase();
                 if !EXECUTORS.contains(&name.as_str()) {
                     return Err((
                         400,
-                        format!("unknown executor '{name}', expected one of {}", EXECUTORS.join("|")),
+                        format!(
+                            "unknown executor '{name}', expected one of {}",
+                            EXECUTORS.join("|")
+                        ),
                     ));
                 }
                 name
@@ -320,36 +329,48 @@ impl Gateway {
                 }
             }
         };
-        let idempotency_key = req
-            .idempotency_key
-            .clone()
-            .filter(|k| !k.trim().is_empty());
+        let idempotency_key = req.idempotency_key.clone().filter(|k| !k.trim().is_empty());
         if let Some(key) = &idempotency_key {
-            if let Some(existing) = self
-                .db
-                .find_job_by_idempotency(key)
-                .map_err(internal)?
-            {
+            if let Some(existing) = self.db.find_job_by_idempotency(key).map_err(internal)? {
                 return Ok(existing);
             }
         }
-        let options = if req.options.is_null() {
+        let mut options = if req.options.is_null() {
             serde_json::json!({})
         } else {
             req.options.clone()
         };
-        let approval_required =
-            executor == "compute-use" && compute_requires_approval(&options);
+        let durable = options
+            .get("durable")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if durable && options.get("max_attempts").is_none() {
+            if let Some(obj) = options.as_object_mut() {
+                obj.insert(
+                    "max_attempts".to_string(),
+                    Value::from(self.config.features.default_max_attempts.max(1)),
+                );
+            }
+        }
+        let max_attempts = options
+            .get("max_attempts")
+            .and_then(Value::as_u64)
+            .unwrap_or(1)
+            .clamp(1, 100) as u32;
+        let policy =
+            crate::policy::ApprovalPolicy::from_json(&self.config.features.approval_policy_json);
+        let decision = policy.evaluate(&executor, &options);
+        if decision == crate::policy::PolicyDecision::Deny {
+            return Err((403, format!("policy denied executor '{executor}'")));
+        }
+        let approval_required = decision == crate::policy::PolicyDecision::Ask
+            || (executor == "compute-use" && compute_requires_approval(&options));
         let now = now_rfc3339();
         let millis = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis())
             .unwrap_or(0);
-        let id = format!(
-            "job_{}_{}",
-            millis,
-            JOB_SEQ.fetch_add(1, Ordering::Relaxed)
-        );
+        let id = format!("job_{}_{}", millis, JOB_SEQ.fetch_add(1, Ordering::Relaxed));
         let status = if approval_required {
             "waiting_approval"
         } else {
@@ -382,6 +403,12 @@ impl Gateway {
             }
             return Err(internal(err));
         }
+        self.db
+            .configure_job_durability(&job.id, durable, max_attempts)
+            .map_err(internal)?;
+        self.db
+            .configure_job_durability(&job.id, durable, max_attempts)
+            .map_err(internal)?;
         if status == "queued" {
             self.spawn_job(id);
             // reload to reflect queued state (status already queued)
@@ -419,7 +446,10 @@ impl Gateway {
             .await;
         });
         let abort = handle.abort_handle();
-        self.running.lock().unwrap().insert(handle_key.clone(), abort);
+        self.running
+            .lock()
+            .unwrap()
+            .insert(handle_key.clone(), abort);
         // A fast job can finish before its handle is inserted; remove stale handle.
         if let Ok(Some(job)) = self.db.get_job(&handle_key) {
             if !matches!(job.status.as_str(), "queued" | "running") {
@@ -492,13 +522,69 @@ impl Gateway {
             if !is_tg || (job.status != "queued" && job.status != "running") {
                 continue;
             }
-            if job.status == "running" && self.db.set_job_status(&job.id, "queued").is_err() {
+            if job.status == "running" {
+                if job.options.get("durable").and_then(Value::as_bool) == Some(true) {
+                    let max_attempts = job
+                        .options
+                        .get("max_attempts")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(self.config.features.default_max_attempts as u64)
+                        .clamp(1, 100);
+                    let attempts = self.db.job_attempts(&job.id).unwrap_or(0) as u64;
+                    if attempts + 1 < max_attempts {
+                        let delay = self.config.features.retry_backoff_secs;
+                        let next_at = (chrono::Utc::now()
+                            + chrono::Duration::seconds(delay as i64))
+                        .to_rfc3339();
+                        if self
+                            .db
+                            .schedule_job_retry(
+                                &job.id,
+                                Some("interrupted by service restart; retry scheduled"),
+                                &next_at,
+                            )
+                            .unwrap_or(false)
+                        {
+                            self.spawn_job(job.id);
+                            recovered += 1;
+                            continue;
+                        }
+                    }
+                }
+                let _ = self.db.finish_job(
+                    &job.id,
+                    "interrupted",
+                    None,
+                    Some("interrupted by service restart"),
+                    None,
+                );
                 continue;
             }
             self.spawn_job(job.id);
             recovered += 1;
         }
         recovered
+    }
+
+    /// Requeue durable jobs whose retry delay has elapsed.
+    pub fn resume_due_jobs(&self) -> usize {
+        let now = crate::db::now_rfc3339();
+        let Ok(jobs) = self.db.list_due_durable_jobs(&now) else {
+            return 0;
+        };
+        let ids: Vec<String> = {
+            let running = self.running.lock().unwrap();
+            jobs.into_iter()
+                .filter(|job| !running.contains_key(&job.id))
+                .map(|job| job.id)
+                .collect()
+        };
+        let mut resumed = 0;
+        for id in ids {
+            self.spawn_job(id);
+            resumed += 1;
+        }
+        resumed
     }
 
     pub fn approve_job(&self, id: &str, approve: bool) -> GwResult<Job> {
@@ -567,14 +653,8 @@ async fn run_job(
         .and_then(|w| std::path::Path::new(w).file_name())
         .and_then(|n| n.to_str())
         .map(str::to_string);
-    match engine::recall_with_context(
-        &db,
-        &config,
-        &openkb,
-        "before_task",
-        project.as_deref(),
-    )
-    .await
+    match engine::recall_with_context(&db, &config, &openkb, "before_task", project.as_deref())
+        .await
     {
         Ok(value) => {
             let summary = value
@@ -597,7 +677,11 @@ async fn run_job(
     }
     let timeout = Duration::from_secs(config.job_timeout_secs.max(1));
     let stream_enabled = job.executor == "opencode"
-        && job.options.get("stream").and_then(Value::as_bool).unwrap_or(false)
+        && job
+            .options
+            .get("stream")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
         && tg_chat_id.is_some()
         && telegram.is_some();
     let (progress_tx, streamer_handle) = if stream_enabled {
@@ -617,7 +701,11 @@ async fn run_job(
     let mut exec_job = job.clone();
     let mut session_generation = 0i64;
     if exec_job.executor == "opencode"
-        && exec_job.options.get("acp").and_then(Value::as_bool).unwrap_or(false)
+        && exec_job
+            .options
+            .get("acp")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
     {
         if exec_job
             .options
@@ -638,6 +726,17 @@ async fn run_job(
         }
     }
 
+    let durable = job
+        .options
+        .get("durable")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let max_attempts = job
+        .options
+        .get("max_attempts")
+        .and_then(Value::as_u64)
+        .unwrap_or(config.features.default_max_attempts as u64)
+        .clamp(1, 100) as u32;
     let outcome = match executors.get(&job.executor) {
         Some(executor) => {
             executor
@@ -681,6 +780,35 @@ async fn run_job(
     } else {
         Some(outcome.output.as_str())
     };
+    if durable && matches!(outcome.status.as_str(), "failed" | "timeout") {
+        let attempts = db.job_attempts(&job_id).unwrap_or(0);
+        if attempts + 1 < max_attempts {
+            let delay = config
+                .features
+                .retry_backoff_secs
+                .saturating_mul((attempts + 1) as u64);
+            let next_at = chrono::Utc::now() + chrono::Duration::seconds(delay as i64);
+            let scheduled = db
+                .schedule_job_retry(
+                    &job_id,
+                    Some(outcome.error.as_deref().unwrap_or("retry scheduled")),
+                    &next_at.to_rfc3339(),
+                )
+                .unwrap_or(false);
+            if scheduled {
+                let _ = db.add_job_log(
+                    &job_id,
+                    "system",
+                    &format!(
+                        "retry scheduled after {delay}s (attempt {}/{max_attempts})",
+                        attempts + 1
+                    ),
+                );
+                cleanup(&running);
+                return;
+            }
+        }
+    }
     let finished_ok = db
         .finish_running_job(
             &job_id,

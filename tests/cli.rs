@@ -44,6 +44,8 @@ fn cfg(dir: &std::path::Path) -> Config {
         note_writeback_dir: dir.join("notes"),
         vault_tag_schema: vec!["*".to_string()],
         vault_relation_schema: vec!["*".to_string()],
+
+        features: harness_service::config::FeatureConfig::for_dir(dir),
     }
 }
 

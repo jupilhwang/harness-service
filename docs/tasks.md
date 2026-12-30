@@ -75,3 +75,25 @@
 - P1: graph-aware recall(`documents` + 1-hop links/pending refs), long-context vault analyze job(`POST /v1/vault/analyze`), openkb `pending_reference` forward-link 저장.
 - P2: UpNote 경계/로컬 mirror runbook 문서화, `/v1/overview.vault` + dashboard Vault 카드, 승격 rule/skill과 note draft 연결(related_to).
 - 검증: `cargo test` 전체 통과, openkb `cargo test memory_blocks::doc_graph` 통과.
+
+## 2026-12-30 — Hermes 1.1 improvements (items 1-6)
+- Baseline: `71ad4c63bda6bbf101c915548f4b983399c79903`
+- [ ] Collector/loader ownership in harness-service
+- [ ] Per-tool allow/ask/deny policy
+- [ ] Durable resumable jobs/outage retry
+- [ ] Background compaction and recall cache
+- [ ] Plugin SDK boundary + offline TestHost
+- [ ] Skill registry validation/revocation
+- [ ] Full verification
+
+## 2026-12-30 — Hermes Agent 1.1 대응 6개 항목
+
+- baseline_revision: `71ad4c63bda6bbf101c915548f4b983399c79903` (worktree `feat/hermes-1-1-improvements`)
+- [x] collector/loader/skills 경계를 harness-service로 이동, openkb 표면 폐기
+- [x] per-tool allow/ask/deny 정책(`/v1/policy`)
+- [x] durable job attempts/backoff/restart resume
+- [x] recall TTL cache + maintenance purge/compact
+- [x] plugin manifest/events + TestHost
+- [x] skill registry validation/quarantine/revocation
+- 검증: harness worktree `cargo test` 전체 통과(94 lib + integration), openkb worktree `cargo test` 전체 통과(732 lib, 1 ignored)
+- 변경은 worktree 브랜치에 있으며 사용자 명시 요청 전까지 커밋/푸시하지 않음.

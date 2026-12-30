@@ -282,15 +282,19 @@ impl Db {
             "ALTER TABLE telegram_sessions ADD COLUMN generation INTEGER NOT NULL DEFAULT 0",
             [],
         );
+        for sql in [
+            "ALTER TABLE jobs ADD COLUMN durable INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE jobs ADD COLUMN max_attempts INTEGER NOT NULL DEFAULT 1",
+            "ALTER TABLE jobs ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE jobs ADD COLUMN next_attempt_at TEXT",
+        ] {
+            let _ = conn.execute(sql, []);
+        }
+
         Ok(())
     }
 
-    pub fn add_evidence(
-        &self,
-        kind: &str,
-        key: &str,
-        label: &str,
-    ) -> rusqlite::Result<()> {
+    pub fn add_evidence(&self, kind: &str, key: &str, label: &str) -> rusqlite::Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "INSERT OR IGNORE INTO evidence (kind, key, label, created_at) VALUES (?1, ?2, ?3, ?4)",
@@ -514,11 +518,7 @@ impl Db {
         Ok(failures as usize)
     }
 
-    pub fn upsert_session(
-        &self,
-        session_id: &str,
-        task_signature: &str,
-    ) -> rusqlite::Result<()> {
+    pub fn upsert_session(&self, session_id: &str, task_signature: &str) -> rusqlite::Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "INSERT INTO sessions (session_id, task_signature, tools, tool_calls, errors, started_at)
@@ -570,7 +570,13 @@ impl Db {
         let mut tools: Vec<String> = serde_json::from_str(&tools_text).unwrap_or_default();
         let cleaned: String = tool
             .chars()
-            .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
             .take(40)
             .collect();
         if !cleaned.is_empty() && !tools.contains(&cleaned) {
@@ -579,14 +585,22 @@ impl Db {
         let tools_json = serde_json::to_string(&tools).unwrap_or_else(|_| "[]".to_string());
         conn.execute(
             "UPDATE sessions SET tools = ?1, tool_calls = ?2, errors = ?3 WHERE session_id = ?4",
-            params![tools_json, calls + 1, errors + if error { 1 } else { 0 }, session_id],
+            params![
+                tools_json,
+                calls + 1,
+                errors + if error { 1 } else { 0 },
+                session_id
+            ],
         )?;
         Ok(())
     }
 
     pub fn delete_session(&self, session_id: &str) -> rusqlite::Result<()> {
         let conn = self.conn.lock().unwrap();
-        conn.execute("DELETE FROM sessions WHERE session_id = ?1", params![session_id])?;
+        conn.execute(
+            "DELETE FROM sessions WHERE session_id = ?1",
+            params![session_id],
+        )?;
         Ok(())
     }
 
@@ -745,9 +759,11 @@ impl Db {
             })
         }
         let rows: Vec<Review> = if filter == "due" {
-            stmt.query_map(params![now_today], map_review)?.collect::<rusqlite::Result<_>>()?
+            stmt.query_map(params![now_today], map_review)?
+                .collect::<rusqlite::Result<_>>()?
         } else {
-            stmt.query_map([], map_review)?.collect::<rusqlite::Result<_>>()?
+            stmt.query_map([], map_review)?
+                .collect::<rusqlite::Result<_>>()?
         };
         Ok(rows)
     }
@@ -774,7 +790,12 @@ impl Db {
         .optional()
     }
 
-    pub fn update_review_outcome(&self, id: i64, outcome: &str, notes: Option<&str>) -> rusqlite::Result<Option<Review>> {
+    pub fn update_review_outcome(
+        &self,
+        id: i64,
+        outcome: &str,
+        notes: Option<&str>,
+    ) -> rusqlite::Result<Option<Review>> {
         let conn = self.conn.lock().unwrap();
         let changed = conn.execute(
             "UPDATE reviews SET outcome = ?1, notes = COALESCE(?2, notes), updated_at = ?3 WHERE id = ?4",
@@ -791,8 +812,16 @@ impl Db {
     pub fn status_counts(&self) -> rusqlite::Result<(usize, usize, usize)> {
         let conn = self.conn.lock().unwrap();
         let events: i64 = conn.query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))?;
-        let errors: i64 = conn.query_row("SELECT COUNT(*) FROM counters WHERE kind='error_fingerprint'", [], |r| r.get(0))?;
-        let traces: i64 = conn.query_row("SELECT COUNT(*) FROM counters WHERE kind='task_trace'", [], |r| r.get(0))?;
+        let errors: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM counters WHERE kind='error_fingerprint'",
+            [],
+            |r| r.get(0),
+        )?;
+        let traces: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM counters WHERE kind='task_trace'",
+            [],
+            |r| r.get(0),
+        )?;
         Ok((events as usize, errors as usize, traces as usize))
     }
 
@@ -868,9 +897,8 @@ impl Db {
 
     pub fn list_jobs(&self, limit: usize) -> rusqlite::Result<Vec<Job>> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT * FROM jobs ORDER BY created_at DESC, rowid DESC LIMIT ?1",
-        )?;
+        let mut stmt =
+            conn.prepare("SELECT * FROM jobs ORDER BY created_at DESC, rowid DESC LIMIT ?1")?;
         let rows = stmt.query_map(params![limit as i64], row_to_job)?;
         rows.collect()
     }
@@ -970,6 +998,89 @@ impl Db {
         Ok(())
     }
 
+    pub fn configure_job_durability(
+        &self,
+        id: &str,
+        durable: bool,
+        max_attempts: u32,
+    ) -> rusqlite::Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE jobs SET durable = ?1, max_attempts = ?2 WHERE id = ?3",
+            params![durable as i32, max_attempts.max(1) as i64, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn job_attempts(&self, id: &str) -> rusqlite::Result<u32> {
+        let conn = self.conn.lock().unwrap();
+        let attempts: i64 = conn.query_row(
+            "SELECT attempts FROM jobs WHERE id = ?1",
+            params![id],
+            |r| r.get(0),
+        )?;
+        Ok(attempts.max(0) as u32)
+    }
+
+    pub fn schedule_job_retry(
+        &self,
+        id: &str,
+        error: Option<&str>,
+        next_attempt_at: &str,
+    ) -> rusqlite::Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let changed = conn.execute(
+            "UPDATE jobs SET status = 'queued', error = ?1, next_attempt_at = ?2, finished_at = NULL,
+                    attempts = attempts + 1
+             WHERE id = ?3 AND status = 'running'",
+            params![error, next_attempt_at, id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn list_due_durable_jobs(&self, now: &str) -> rusqlite::Result<Vec<Job>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT * FROM jobs
+             WHERE status = 'queued' AND durable = 1
+               AND (next_attempt_at IS NULL OR next_attempt_at <= ?1)
+             ORDER BY created_at ASC, rowid ASC",
+        )?;
+        let rows = stmt.query_map(params![now], row_to_job)?;
+        rows.collect()
+    }
+
+    pub fn purge_expired_recall_cache(&self, now_epoch: u64) -> rusqlite::Result<usize> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT key, value FROM kv WHERE key LIKE 'recall_cache:%'")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        let mut expired = Vec::new();
+        for (key, raw) in rows.flatten() {
+            let expires = serde_json::from_str::<Value>(&raw)
+                .ok()
+                .and_then(|v| v.get("expires_at").and_then(Value::as_u64))
+                .unwrap_or(0);
+            if expires <= now_epoch {
+                expired.push(key);
+            }
+        }
+        let mut removed = 0;
+        for key in expired {
+            removed += conn.execute("DELETE FROM kv WHERE key = ?1", params![key])?;
+        }
+        Ok(removed)
+    }
+
+    pub fn purge_old_logs(&self, cutoff: &str) -> rusqlite::Result<usize> {
+        let conn = self.conn.lock().unwrap();
+        let logs = conn.execute("DELETE FROM job_logs WHERE at < ?1", params![cutoff])?;
+        let events = conn.execute(
+            "DELETE FROM events WHERE processed_at IS NOT NULL AND processed_at != 'processing' AND processed_at < ?1",
+            params![cutoff],
+        )?;
+        Ok(logs + events)
+    }
+
     pub fn transition_note_draft_status(
         &self,
         id: i64,
@@ -1053,9 +1164,8 @@ impl Db {
 
     pub fn job_logs(&self, job_id: &str) -> rusqlite::Result<Vec<Value>> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT stream, line, at FROM job_logs WHERE job_id = ?1 ORDER BY id",
-        )?;
+        let mut stmt =
+            conn.prepare("SELECT stream, line, at FROM job_logs WHERE job_id = ?1 ORDER BY id")?;
         let rows = stmt.query_map(params![job_id], |r| {
             Ok(serde_json::json!({
                 "stream": r.get::<_, String>(0)?,
@@ -1082,11 +1192,9 @@ impl Db {
 
     pub fn kv_get(&self, key: &str) -> rusqlite::Result<Option<String>> {
         let conn = self.conn.lock().unwrap();
-        conn.query_row(
-            "SELECT value FROM kv WHERE key = ?1",
-            params![key],
-            |r| r.get(0),
-        )
+        conn.query_row("SELECT value FROM kv WHERE key = ?1", params![key], |r| {
+            r.get(0)
+        })
         .optional()
     }
 
@@ -1139,7 +1247,8 @@ impl Db {
         )?;
         let id = conn.last_insert_rowid();
         drop(conn);
-        self.get_note_draft(id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)
+        self.get_note_draft(id)?
+            .ok_or(rusqlite::Error::QueryReturnedNoRows)
     }
 
     pub fn get_note_draft(&self, id: i64) -> rusqlite::Result<Option<NoteDraft>> {
@@ -1194,5 +1303,89 @@ impl Db {
             |r| r.get(0),
         )?;
         Ok(n as usize)
+    }
+}
+
+#[cfg(test)]
+mod durable_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn test_job(id: &str, options: Value) -> Job {
+        Job {
+            id: id.to_string(),
+            idempotency_key: None,
+            executor: "llm".to_string(),
+            prompt: "prompt".to_string(),
+            status: "queued".to_string(),
+            options,
+            created_at: now_rfc3339(),
+            started_at: None,
+            finished_at: None,
+            result: None,
+            error: None,
+            exit_code: None,
+            approval_required: false,
+            approved: None,
+            requester: None,
+            workspace: None,
+        }
+    }
+
+    #[test]
+    fn durable_retry_schedules_and_lists_due_job() {
+        let db = Db::open_in_memory().unwrap();
+        db.insert_job(&test_job(
+            "job1",
+            json!({"durable": true, "max_attempts": 3}),
+        ))
+        .unwrap();
+        db.configure_job_durability("job1", true, 3).unwrap();
+        assert!(db.mark_job_running("job1").unwrap());
+        assert_eq!(db.job_attempts("job1").unwrap(), 0);
+        assert!(db
+            .schedule_job_retry("job1", Some("temporary outage"), "2030-01-01T00:00:00Z")
+            .unwrap());
+        assert_eq!(db.job_attempts("job1").unwrap(), 1);
+        let job = db.get_job("job1").unwrap().unwrap();
+        assert_eq!(job.status, "queued");
+        assert!(db
+            .list_due_durable_jobs("2030-01-02T00:00:00Z")
+            .unwrap()
+            .iter()
+            .any(|j| j.id == "job1"));
+        assert!(db
+            .list_due_durable_jobs("2029-01-01T00:00:00Z")
+            .unwrap()
+            .is_empty());
+        assert!(!db
+            .schedule_job_retry("job1", Some("late"), "2030-01-01T00:00:00Z")
+            .unwrap());
+    }
+
+    #[test]
+    fn recall_cache_purge_and_old_log_compaction() {
+        let db = Db::open_in_memory().unwrap();
+        db.kv_set("recall_cache:before_task:old", r#"{"expires_at":1}"#)
+            .unwrap();
+        db.kv_set(
+            "recall_cache:before_task:live",
+            r#"{"expires_at":9999999999}"#,
+        )
+        .unwrap();
+        let purged = db.purge_expired_recall_cache(100).unwrap();
+        assert_eq!(purged, 1);
+        assert!(db.kv_get("recall_cache:before_task:old").unwrap().is_none());
+        assert!(db
+            .kv_get("recall_cache:before_task:live")
+            .unwrap()
+            .is_some());
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute("INSERT INTO job_logs (job_id, stream, line, at) VALUES ('j','stdout','old','2000-01-01T00:00:00Z')", []).unwrap();
+            conn.execute("INSERT INTO events (event_id, kind, payload, received_at, processed_at) VALUES ('e','x','{}','2000-01-01T00:00:00Z','2000-01-01T00:00:00Z')", []).unwrap();
+        }
+        let compacted = db.purge_old_logs("2025-01-01T00:00:00Z").unwrap();
+        assert_eq!(compacted, 2);
     }
 }

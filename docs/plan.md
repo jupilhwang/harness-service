@@ -169,7 +169,7 @@ flowchart TB
 - **P0-2 ContextPacket**: `engine::recall`이 openkb recall 결과에 1-hop 링크 확장(`links`), harness 실시간 상태(`context`: 실패 fingerprint, 활성 job, 최근 이벤트), 엔티티 요약(`entities`)과 `packet{truth, matters_now, next}`를 합쳐 반환한다.
 - **P0-3 자동 검증**: 승격 시 baseline 카운터를 기록하고, `verify_by` 도래 시 카운터 변화로 confirmed/refuted를 판정해 리뷰/outcome을 자동 갱신한다. refuted 규칙은 openkb에서 archive한다.
 - **P1-4 최소 온톨로지**: `src/ontology.rs`에 엔티티 종류와 관계 타입(`evidenced_by`, `derived_from`, `applies_to`, `prevents`, `supersedes`) 레지스트리/검증을 두고 엣지 생성에 적용한다.
-- **P1-5 스킬 평면 통합**: `SKILL.md`에 Preconditions/Fallback/Escalation 구조를 추가하고, openkb SkillStore가 `OPENKB_SKILLS_DIR`(기본 `~/.agents/skills`)를 읽도록 맞춘다.
+- **P1-5 스킬 평면 통합**: `SKILL.md`에 Preconditions/Fallback/Escalation 구조를 추가하고, harness-service가 `HARNESS_SKILLS_DIR`/`~/.agents/skills`의 스킬 로더·검증·철회를 소유한다. openkb는 저장·검색·recall과 문서/메모리 그래프만 담당한다.
 - **P1-6 실행 피드백**: job 시작 시 `before_task` recall을 job log에 기록하고, 종료 시 reasoning-trace/실패 error-event와 카운터를 자동 기록한다.
 - **P2-7 상태/모순/대시보드**: 엔티티 수와 링크를 recall packet에 포함하고, 반복 실패가 durable 규칙과 충돌하면 contradiction review를 생성하며, `/v1/overview`에 레이어별 semantic_spine 지표를 추가한다.
 - **P0-4 recall 상한 정책**: 하네스 recall 경계에서 블록 수·섹션별 블록 수·블록 본문·전체 payload 상한을 적용한다. 기본값은 `HARNESS_RECALL_MAX_CHARS=32000`, `HARNESS_RECALL_MAX_BLOCK_CHARS=2000`, `HARNESS_RECALL_MAX_BLOCKS=24`, `HARNESS_RECALL_MAX_SECTION_BLOCKS=8`이며, 절단 블록에는 `truncated`/`original_chars`를, 응답에는 `truncation` 및 `packet.truth.recall_*` 메타데이터를 기록한다. openkb 쓰기 전에도 `MAX_MEMORY_CONTENT_CHARS=8000`으로 본문을 제한한다.
@@ -223,9 +223,15 @@ flowchart TB
 X 글(Karpathy-style knowledge stack)의 교훈을 harness-service에 반영: 로컬 그래프를 ground truth로 두고, 에이전트가 유용한 결과를 노트로 되돌리며, 모델이 만든 dead link/불일치 tag를 주기적으로 lint/triage한다.
 
 - 주간 vault lint job (`POST /v1/vault/lint`, scheduler interval): 문서 그래프 `pending_reference`/dangling link, orphan docs, duplicate titles, expired `verify_by`, tag/relation schema violation, pending note drafts를 점검하고 kv 저장 + Telegram 요약.
-- UpNote/openkb freshness: `openkb workspace --action refresh`를 scheduler 주기 작업에 추가하고 마지막 sync/error를 `/v1/vault/lint` 및 `/v1/overview.vault`에 노출.
-- 승인 기반 note write-back: `note_drafts`에 초안 저장(rule/skill 승격 시 자동 초안 포함), approve 시 `HARNESS_NOTE_WRITEBACK_DIR`에 frontmatter Markdown 기록, reject 시 폐기. UpNote는 읽기 소스이고 canonical 로컬 Markdown mirror는 openkb VFS에 둔다.
+- UpNote/collector freshness: harness-service의 collector(`/v1/collector/refresh`, `HARNESS_COLLECTOR_ROOT`)가 UpNote를 포함한 소스 수집·갱신을 소유하고 scheduler 주기 작업으로 마지막 sync/error를 `/v1/vault/lint` 및 `/v1/overview.vault`에 노출한다.
+- 승인 기반 note write-back: `note_drafts`에 초안 저장(rule/skill 승격 시 자동 초안 포함), approve 시 `HARNESS_NOTE_WRITEBACK_DIR`에 frontmatter Markdown 기록, reject 시 폐기. UpNote는 harness-service collector가 읽는 소스이고 canonical 로컬 Markdown mirror는 openkb VFS에 둔다(openkb는 수집/스킬 로더 기능을 노출하지 않는다).
 - Graph-aware recall: recall packet에 관련 문서 노드의 1-hop links/backlinks와 pending reference를 포함한다.
 - 장문맥 batch: `POST /v1/vault/analyze`로 lint report 기반 `llm` job을 생성해 vault 전체 개선안을 주기적으로 검토한다.
 - Ontology validation: `HARNESS_VAULT_TAG_SCHEMA`/`HARNESS_VAULT_RELATION_SCHEMA`로 문서·메모리 태그/관계를 lint하고 note draft 생성 시 검증한다.
 - Dashboard: `/v1/overview.vault` 및 `/dashboard`에 lint/sync/draft 지표 추가.
+
+## 2026-12-30 — Collector/Loader 경계 정리 (Hermes 1.1)
+
+- 소스 수집·커넥터·플러그인(`src/collector.rs`, `src/connectors/`, `src/resources/`, `src/vfs/`)과 스킬 로더·검증·철회(`src/skills.rs`, `src/registry.rs`)를 harness-service로 이동했다. openkb의 ingest/refresh/skills/skill/skill_search 및 `openkb add`/`openkb_add`는 harness-service로 이동 안내 오류를 반환한다.
+- openkb는 문서/메모리 저장, 검색, recall, 임베딩, 그래프에 집중한다.
+- 추가 Hermes Agent 1.1 대응: per-tool approval policy(`/v1/policy`), durable job 재시도/복구, recall TTL 캐시/로그 정리(`/v1/maintenance/compact`), plugin manifest + TestHost, 스킬 레지스트리 검증/격리/철회(`/v1/skills`).

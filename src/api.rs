@@ -38,10 +38,23 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/executors", get(list_executors))
         .route("/vault/lint", get(get_vault_lint).post(post_vault_lint))
         .route("/vault/analyze", post(post_vault_analyze))
-        .route("/notes/drafts", get(list_note_drafts).post(create_note_draft))
+        .route(
+            "/notes/drafts",
+            get(list_note_drafts).post(create_note_draft),
+        )
         .route("/notes/drafts/{id}/approve", post(approve_note_draft))
         .route("/notes/drafts/{id}/reject", post(reject_note_draft))
         .route("/overview", get(get_overview))
+        .route("/policy", get(policy_get))
+        .route("/policy/evaluate", post(policy_evaluate))
+        .route("/collector/ingest", post(collector_ingest))
+        .route("/collector/resources", get(collector_resources))
+        .route("/collector/refresh", post(collector_refresh))
+        .route("/skills", get(skills_get))
+        .route("/skills/validate", post(skills_validate))
+        .route("/skills/{name}/revoke", post(skills_revoke))
+        .route("/plugins", get(plugins_get))
+        .route("/maintenance/compact", post(maintenance_compact))
         .layer(middleware::from_fn_with_state(state.clone(), require_auth));
 
     let mcp = Router::new()
@@ -49,10 +62,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/mcp",
             post(crate::mcp::post_mcp).delete(crate::mcp::delete_mcp),
         )
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            require_auth,
-        ));
+        .layer(middleware::from_fn_with_state(state.clone(), require_auth));
 
     Router::new()
         .route("/health", get(health))
@@ -62,11 +72,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .with_state(state)
 }
 
-async fn require_auth(
-    State(state): State<Arc<AppState>>,
-    req: Request,
-    next: Next,
-) -> Response {
+async fn require_auth(State(state): State<Arc<AppState>>, req: Request, next: Next) -> Response {
     if let Some(expected) = state.config.api_token.as_deref().filter(|t| !t.is_empty()) {
         let provided = req
             .headers()
@@ -79,7 +85,11 @@ async fn require_auth(
             .and_then(|v| v.to_str().ok());
         let ok = provided == Some(expected) || alt == Some(expected);
         if !ok {
-            return (StatusCode::UNAUTHORIZED, Json(json!({"error": "unauthorized"}))).into_response();
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({"error": "unauthorized"})),
+            )
+                .into_response();
         }
     }
     next.run(req).await
@@ -129,8 +139,12 @@ async fn get_recall(
     }
 }
 
-async fn get_status(State(state): State<Arc<AppState>>) -> Result<Json<engine::StatusResponse>, ApiError> {
-    engine::status(&state).map(Json).map_err(|e| api_err(500, e))
+async fn get_status(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<engine::StatusResponse>, ApiError> {
+    engine::status(&state)
+        .map(Json)
+        .map_err(|e| api_err(500, e))
 }
 
 #[derive(Deserialize, Default)]
@@ -208,7 +222,10 @@ async fn post_notification_test(
     Json(req): Json<TestNotifyRequest>,
 ) -> Result<Json<Value>, ApiError> {
     let Some(tg) = &state.telegram else {
-        return Err(api_err(400, "telegram not configured (HARNESS_TELEGRAM_TOKEN)"));
+        return Err(api_err(
+            400,
+            "telegram not configured (HARNESS_TELEGRAM_TOKEN)",
+        ));
     };
     let chat_id = req
         .chat_id
@@ -231,8 +248,13 @@ async fn get_vault_lint(State(state): State<Arc<AppState>>) -> Json<Value> {
     Json(crate::vault::overview(&state.config, &state.db))
 }
 
-async fn post_vault_lint(State(state): State<Arc<AppState>>) -> Result<Json<crate::vault::VaultLint>, ApiError> {
-    crate::vault::run_lint(&state).await.map(Json).map_err(|e| api_err(500, e))
+async fn post_vault_lint(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<crate::vault::VaultLint>, ApiError> {
+    crate::vault::run_lint(&state)
+        .await
+        .map(Json)
+        .map_err(|e| api_err(500, e))
 }
 
 async fn post_vault_analyze(State(state): State<Arc<AppState>>) -> Result<Json<Value>, ApiError> {
@@ -380,4 +402,163 @@ async fn approve_execution(
         .approve_job(&id, req.approve)
         .map_err(|(code, msg)| api_err(code, msg))?;
     Ok(Json(json!({ "job": job })))
+}
+
+#[derive(Deserialize)]
+struct PolicyEvaluateRequest {
+    executor: String,
+    #[serde(default)]
+    tool: Option<String>,
+    #[serde(default)]
+    action: Option<String>,
+}
+
+async fn policy_get(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let policy =
+        crate::policy::ApprovalPolicy::from_json(&state.config.features.approval_policy_json);
+    Json(json!({"rules": policy.rules()}))
+}
+
+async fn policy_evaluate(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<PolicyEvaluateRequest>,
+) -> Json<Value> {
+    let policy =
+        crate::policy::ApprovalPolicy::from_json(&state.config.features.approval_policy_json);
+    let options = json!({"tool": req.tool, "action": req.action});
+    let decision = policy.evaluate(&req.executor, &options);
+    Json(json!({"decision": decision}))
+}
+
+#[derive(Deserialize)]
+struct CollectorIngestRequest {
+    source: String,
+    #[serde(default)]
+    to: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    tags: Option<Vec<String>>,
+    #[serde(default)]
+    site: Option<bool>,
+    #[serde(default)]
+    watch_interval: Option<f64>,
+    #[serde(default)]
+    depth: Option<u32>,
+    #[serde(default)]
+    max_pages: Option<usize>,
+    #[serde(default)]
+    delay_ms: Option<u64>,
+    #[serde(default)]
+    same_prefix: Option<String>,
+    #[serde(default)]
+    sitemap: Option<bool>,
+    #[serde(default)]
+    query: Option<String>,
+    #[serde(default)]
+    table: Option<String>,
+    #[serde(default)]
+    url_env: Option<String>,
+    #[serde(default)]
+    db_url: Option<String>,
+    #[serde(default)]
+    exclude: Option<Vec<String>>,
+    #[serde(default)]
+    connector: Option<String>,
+    #[serde(default)]
+    params: Option<serde_json::Map<String, Value>>,
+}
+
+async fn collector_ingest(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<CollectorIngestRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let opts = crate::resources::IngestOptions {
+        to: req.to,
+        description: req.description.unwrap_or_default(),
+        tags: req.tags.unwrap_or_default(),
+        site: req.site.unwrap_or(false),
+        watch_interval: req.watch_interval.unwrap_or(0.0),
+        depth: req.depth,
+        max_pages: req.max_pages,
+        delay_ms: req.delay_ms,
+        same_prefix: req.same_prefix,
+        sitemap: req.sitemap,
+        query: req.query,
+        table: req.table,
+        url_env: req.url_env,
+        db_url: req.db_url,
+        exclude: req.exclude.unwrap_or_default(),
+        connector: req.connector,
+        params: req.params.unwrap_or_default().into_iter().collect(),
+    };
+    let collector = crate::collector::Collector::from_config(&state.config);
+    match collector.ingest(&req.source, &opts).await {
+        Ok(record) => Ok(Json(json!({"status": "ok", "record": record}))),
+        Err(err) => Err(api_err(400, err.to_string())),
+    }
+}
+
+async fn collector_resources(State(state): State<Arc<AppState>>) -> Result<Json<Value>, ApiError> {
+    let collector = crate::collector::Collector::from_config(&state.config);
+    collector
+        .list_resources()
+        .map(|resources| Json(json!({"status": "ok", "resources": resources})))
+        .map_err(|err| api_err(500, err.to_string()))
+}
+
+async fn collector_refresh(State(state): State<Arc<AppState>>) -> Result<Json<Value>, ApiError> {
+    let collector = crate::collector::Collector::from_config(&state.config);
+    let now = chrono::Utc::now().timestamp();
+    collector
+        .refresh_due(now)
+        .await
+        .map(|refreshed| Json(json!({"status": "ok", "refreshed": refreshed})))
+        .map_err(|err| api_err(500, err.to_string()))
+}
+
+async fn skills_get(State(state): State<Arc<AppState>>) -> Result<Json<Value>, ApiError> {
+    let skills = crate::registry::list_skills(&state.config).map_err(|err| api_err(500, err))?;
+    let issues = crate::registry::validate_skills(&state.db, &state.config);
+    Ok(Json(
+        json!({"status": "ok", "skills": skills, "issues": issues}),
+    ))
+}
+
+async fn skills_validate(State(state): State<Arc<AppState>>) -> Result<Json<Value>, ApiError> {
+    let quarantined = crate::registry::quarantine_invalid(&state.db, &state.config)
+        .map_err(|err| api_err(500, err))?;
+    Ok(Json(json!({"status": "ok", "quarantined": quarantined})))
+}
+
+async fn skills_revoke(
+    State(state): State<Arc<AppState>>,
+    Path(name): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let revoked = crate::registry::revoke_skill(&state.db, &state.config, &name)
+        .map_err(|err| api_err(400, err))?;
+    Ok(Json(json!({"status": "ok", "revoked": revoked})))
+}
+
+async fn plugins_get(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let manifests = crate::plugin::list_manifests(&state.config.features.plugins_dir);
+    Json(json!({"status": "ok", "plugins": manifests}))
+}
+
+async fn maintenance_compact(State(state): State<Arc<AppState>>) -> Result<Json<Value>, ApiError> {
+    let now = chrono::Utc::now().timestamp().max(0) as u64;
+    let cache = state
+        .db
+        .purge_expired_recall_cache(now)
+        .map_err(|err| api_err(500, err.to_string()))?;
+    let cutoff = (chrono::Utc::now()
+        - chrono::Duration::days(state.config.features.maintenance_retention_days as i64))
+    .to_rfc3339();
+    let logs = state
+        .db
+        .purge_old_logs(&cutoff)
+        .map_err(|err| api_err(500, err.to_string()))?;
+    Ok(Json(
+        json!({"status": "ok", "cache_purged": cache, "logs_pruned": logs}),
+    ))
 }

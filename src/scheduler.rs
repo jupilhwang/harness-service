@@ -38,6 +38,29 @@ pub fn spawn_scheduler(state: Arc<AppState>) {
             sync_claude_skills(&state).await;
             crate::vault::maybe_refresh_upnote(&state).await;
             crate::vault::maybe_run_vault_lint(&state).await;
+            let resumed = state.gateway.resume_due_jobs();
+            if resumed > 0 {
+                tracing::info!("[scheduler] resumed {resumed} due durable jobs");
+            }
+            let now_epoch = chrono::Utc::now().timestamp().max(0) as u64;
+            if let Ok(n) = state.db.purge_expired_recall_cache(now_epoch) {
+                if n > 0 {
+                    tracing::info!("[scheduler] purged {n} expired recall cache entries");
+                }
+            }
+            let cutoff = (chrono::Utc::now()
+                - chrono::Duration::days(state.config.features.maintenance_retention_days as i64))
+            .to_rfc3339();
+            if let Ok(n) = state.db.purge_old_logs(&cutoff) {
+                if n > 0 {
+                    tracing::info!("[scheduler] pruned {n} old log rows");
+                }
+            }
+            if let Ok(q) = crate::registry::quarantine_invalid(&state.db, &state.config) {
+                if !q.is_empty() {
+                    tracing::info!("[scheduler] quarantined skills: {:?}", q);
+                }
+            }
         }
     });
 }
@@ -59,7 +82,11 @@ async fn consolidate(state: &AppState) {
 }
 
 async fn sync_claude_skills(state: &AppState) {
-    let script = state.config.agents_dir.join("bin").join("sync-claude-skills.sh");
+    let script = state
+        .config
+        .agents_dir
+        .join("bin")
+        .join("sync-claude-skills.sh");
     if !script.exists() {
         return;
     }
