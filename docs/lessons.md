@@ -29,3 +29,8 @@
 
 - 실수: clean 빌드용 임시 git worktree를 만든 뒤 작업 완료 후 제거하지 않아 사용자가 정리를 요청했다.
 - 규칙: 임시 worktree는 작업 종료 시 `git worktree remove` + `git worktree prune`으로 정리하고 `git worktree list`로 잔여 여부를 확인한다.
+
+## 2026-12-30 — openkb에 collector/loader 책임을 남긴 경계 혼재
+
+- 실수: 수집(connector/ingestion)과 스킬 loader 같은 수집·적재 기능이 openkb 내부에 남아 있어, 저장·검색·recall 엔진이어야 할 openkb가 harness-service의 정책/소유권 경계를 넘었다.
+- 규칙: 수집·적재·스킬 로딩 정책은 harness-service가 소유하고 openkb에는 저장·검색·recall 엔진만 둔다. 경계 변경 시 `docs/plan.md` 컴포넌트 책임 표와 실제 호출 경로를 대조하고, 필요한 개선은 Hermes Agent 1.1 릴리스의 durable/resume/compaction/plugin/permission 변경도 함께 검토한다.
