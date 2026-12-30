@@ -181,3 +181,11 @@ UpNote는 클라우드 노트 앱이므로 openkb처럼 로컬 Markdown 백링�
 - ACP permission requests default to allow for now. Set job option `"acp_permission": "reject"` (or `"deny"`) to cancel them.
 - openkb HTTP binds `127.0.0.1` only, sends no wildcard CORS headers, and optionally requires `Authorization: Bearer <OPENKB_HTTP_TOKEN>` or `x-api-token` when `OPENKB_HTTP_TOKEN` is set.
 
+## Collector -> openkb 동기화 (2027-01-01)
+
+- 스케줄러 tick에서 `Collector::refresh_due(now)`로 watch가 도래한 소스(UpNote 포함)를 harness VFS에 갱신하고, 이어서 openkb HTTP `POST /vfs/sync`를 호출합니다.
+- `POST /v1/collector/ingest`, `POST /v1/collector/refresh`, note draft approve 직후에도 즉시 best-effort 동기화를 호출합니다.
+- 실패 시 수집 결과는 VFS에 남고 `upnote_refresh:last_error`/API `sync_error`에 기록되며 다음 tick에 재시도됩니다.
+- openkb `/vfs/sync`는 변경된 VFS 문서만 incremental FTS/vector/graph 업데이트하고 in-memory documents/BM25를 재적재합니다.
+- 세션 이벤트/메모리는 별도 경로(`/v1/events` → engine counters/traces/promotions → OpenKb memory write)로 흐릅니다.
+

@@ -78,13 +78,13 @@
 
 ## 2026-12-30 — Hermes 1.1 improvements (items 1-6)
 - Baseline: `71ad4c63bda6bbf101c915548f4b983399c79903`
-- [ ] Collector/loader ownership in harness-service
-- [ ] Per-tool allow/ask/deny policy
-- [ ] Durable resumable jobs/outage retry
-- [ ] Background compaction and recall cache
-- [ ] Plugin SDK boundary + offline TestHost
-- [ ] Skill registry validation/revocation
-- [ ] Full verification
+- [x] Collector/loader ownership in harness-service
+- [x] Per-tool allow/ask/deny policy
+- [x] Durable resumable jobs/outage retry
+- [x] Background compaction and recall cache
+- [x] Plugin SDK boundary + offline TestHost
+- [x] Skill registry validation/revocation
+- [x] Full verification
 
 ## 2026-12-30 — Hermes Agent 1.1 대응 6개 항목
 
