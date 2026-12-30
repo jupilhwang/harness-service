@@ -68,3 +68,10 @@
   - `src/telegram.rs`: `callback_query`(`new_session`/`cancel:<job_id>`) 호환 처리, `stopped_message_generation`(실행 중 job 취소), `setMyCommands` 등록.
   - 검증: `cargo test` 전체 통과(mock Telegram에서 Rich 최종 메시지·드래프트 partial·버튼·콜백·중지 취소 확인), `cargo build --release` 통과.
 - reasoning effort 기본 high(2026-12-29): OpenCode 전역 build/plan agent를 `opencode-go/deepseek-v4.1-flash#high`로 설정하고, harness-service Telegram ACP는 `HARNESS_TELEGRAM_EFFORT`(기본 `high`)를 `session/set_config_option` `configId=effort`로 전달하도록 추가(`executors.rs`). `tests/telegram_acp.rs`에서 effort=high 설정 호출 확인.
+
+## 2026-12-30 — Vault lint / graph quality / note write-back (P0/P1/P2)
+
+- P0: 주간 vault lint job (`POST /v1/vault/lint`), UpNote/openkb refresh scheduler + freshness kv, tag/relation schema validation, 승인 기반 note write-back 초안/approve/reject API.
+- P1: graph-aware recall(`documents` + 1-hop links/pending refs), long-context vault analyze job(`POST /v1/vault/analyze`), openkb `pending_reference` forward-link 저장.
+- P2: UpNote 경계/로컬 mirror runbook 문서화, `/v1/overview.vault` + dashboard Vault 카드, 승격 rule/skill과 note draft 연결(related_to).
+- 검증: `cargo test` 전체 통과, openkb `cargo test memory_blocks::doc_graph` 통과.

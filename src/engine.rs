@@ -560,6 +560,12 @@ pub async fn run_improve(state: &AppState, apply: bool) -> Result<ImproveReport,
                         &prediction,
                         &verify_by,
                     );
+                    let _ = state.db.create_note_draft(
+                        &format!("Auto rule {label}"),
+                        &content,
+                        &["auto-rule".to_string(), "error-pattern".to_string()],
+                        std::slice::from_ref(&label),
+                    );
                     written = true;
                 }
                 Err(err) => {
@@ -718,6 +724,12 @@ pub async fn run_improve(state: &AppState, apply: bool) -> Result<ImproveReport,
                                 &format!("Verify auto-drafted skill {slug} is reused"),
                                 &prediction,
                                 &verify_by,
+                            );
+                            let _ = state.db.create_note_draft(
+                                &format!("Auto skill {slug}"),
+                                &block_content,
+                                &["skill-draft".to_string(), "auto-generated".to_string()],
+                                std::slice::from_ref(&label),
                             );
                         }
                         Err(err) => {
@@ -1018,10 +1030,12 @@ pub async fn recall_with_context(
         .collect();
     let evidence_total: usize = evidence_stats.values().sum();
     let promotions_total: usize = promotions.values().sum();
+    let documents = crate::vault::recall_documents(config, project);
     let truth = serde_json::json!({
         "trigger": trigger,
         "project": project,
         "recalled_blocks": labels.len(),
+        "documents": documents.len(),
         "error_patterns": error_counters.len(),
         "task_traces": trace_counters.len(),
         "rule_promotions": promotions.get("rule").copied().unwrap_or(0),
@@ -1081,6 +1095,7 @@ pub async fn recall_with_context(
             }),
         );
         obj.insert("links".into(), Value::Array(links));
+        obj.insert("documents".into(), Value::Array(documents));
         obj.insert("truncation".into(), truncation);
         obj.insert(
             "packet".into(),

@@ -453,5 +453,6 @@ pub async fn overview(state: &AppState) -> Value {
         "clients": clients,
         "recent_jobs": jobs,
         "semantic_spine": semantic_spine_overview(state),
+        "vault": crate::vault::overview(&state.config, &state.db),
     })
 }

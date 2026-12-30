@@ -45,6 +45,13 @@ fn base_config(dir: &std::path::Path) -> Config {
         recall_max_block_chars: 2000,
         recall_max_blocks: 24,
         recall_max_section_blocks: 8,
+        openkb_memory_db: dir.join("openkb-memory.sqlite"),
+        openkb_doc_db: dir.join("openkb-index.sqlite"),
+        vault_lint_interval_secs: 0,
+        upnote_refresh_interval_secs: 0,
+        note_writeback_dir: dir.join("notes"),
+        vault_tag_schema: vec!["*".to_string()],
+        vault_relation_schema: vec!["*".to_string()],
     }
 }
 
@@ -805,4 +812,76 @@ async fn dashboard_page_and_overview_report_all_subsystems() {
         overview["semantic_spine"]["trace_learn"]["due_reviews"],
         status["due_reviews"]
     );
+}
+
+#[tokio::test]
+async fn vault_lint_note_draft_and_analyze_endpoints_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = base_config(dir.path());
+    let llm = start_fake_llm("VAULT_ANALYSIS").await;
+    cfg.llm_base_url = Some(llm);
+    cfg.llm_model = Some("fake-model".into());
+    cfg.llm_api_key = Some("test-key".into());
+    let (base, _state, client) = start_service(cfg).await;
+
+    let lint: Value = client
+        .post(format!("{base}/v1/vault/lint"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(lint["generated_at"].is_string(), "lint={lint}");
+
+    let draft: Value = client
+        .post(format!("{base}/v1/notes/drafts"))
+        .json(&json!({
+            "title": "Weekly Review",
+            "content": "Body text",
+            "tags": ["project/demo"],
+            "related_to": ["Rule_1"]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(draft["status"], "pending", "draft={draft}");
+    let id = draft["id"].as_i64().unwrap();
+    let approved: Value = client
+        .post(format!("{base}/v1/notes/drafts/{id}/approve"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(approved["status"], "approved", "approved={approved}");
+    assert!(std::path::Path::new(approved["path"].as_str().unwrap()).exists());
+
+    let analyzed: Value = client
+        .post(format!("{base}/v1/vault/analyze"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let job_id = analyzed["job"]["id"].as_str().unwrap();
+    let done = wait_job(&client, &base, job_id).await;
+    assert_eq!(done["job"]["status"], "succeeded", "done={done}");
+    assert!(done["job"]["result"].as_str().unwrap_or("").contains("VAULT_ANALYSIS"));
+
+    let overview: Value = client
+        .get(format!("{base}/v1/overview"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(overview["vault"]["latest_lint"].is_object());
+    assert_eq!(overview["vault"]["pending_note_drafts"], 0);
 }

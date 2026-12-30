@@ -30,6 +30,13 @@ pub struct Config {
     pub recall_max_block_chars: usize,
     pub recall_max_blocks: usize,
     pub recall_max_section_blocks: usize,
+    pub openkb_memory_db: PathBuf,
+    pub openkb_doc_db: PathBuf,
+    pub vault_lint_interval_secs: u64,
+    pub upnote_refresh_interval_secs: u64,
+    pub note_writeback_dir: PathBuf,
+    pub vault_tag_schema: Vec<String>,
+    pub vault_relation_schema: Vec<String>,
 }
 
 fn env_nonempty(key: &str) -> Option<String> {
@@ -92,6 +99,38 @@ fn dotenv_vars() -> Vec<(String, String)> {
     std::fs::read_to_string(path)
         .map(|s| parse_dotenv(&s))
         .unwrap_or_default()
+}
+
+
+fn split_schema(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn default_tag_schema() -> Vec<String> {
+    [
+        "error-pattern*", "auto-rule", "user-preference", "protected", "pinned",
+        "skill-draft*", "auto-generated", "reasoning-trace", "event-log", "analysis",
+        "handoff", "snapshot", "onboarding", "project/*", "concept/*", "decision/*",
+        "meta/*", "rule/*", "doc/*",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect()
+}
+
+fn default_relation_schema() -> Vec<String> {
+    [
+        "evidenced_by", "derived_from", "applies_to", "prevents", "supersedes",
+        "related", "references", "links_to", "mentions", "possible_duplicate",
+        "not_duplicate", "superseded_by", "pending_reference", "merged_from",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect()
 }
 
 impl Config {
@@ -178,6 +217,27 @@ impl Config {
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(8)
                 .max(1),
+            openkb_memory_db: env_nonempty("HARNESS_OPENKB_MEMORY_DB")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| home.join(".cache/openkb/memory.sqlite")),
+            openkb_doc_db: env_nonempty("HARNESS_OPENKB_DOC_DB")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| home.join(".cache/openkb/index.sqlite")),
+            vault_lint_interval_secs: env_nonempty("HARNESS_VAULT_LINT_INTERVAL_SECS")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(604800),
+            upnote_refresh_interval_secs: env_nonempty("HARNESS_UPNOTE_REFRESH_INTERVAL_SECS")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(3600),
+            note_writeback_dir: env_nonempty("HARNESS_NOTE_WRITEBACK_DIR")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| home.join(".cache/openkb/vfs/resources/notes")),
+            vault_tag_schema: env_nonempty("HARNESS_VAULT_TAG_SCHEMA")
+                .map(|v| split_schema(&v))
+                .unwrap_or_else(default_tag_schema),
+            vault_relation_schema: env_nonempty("HARNESS_VAULT_RELATION_SCHEMA")
+                .map(|v| split_schema(&v))
+                .unwrap_or_else(default_relation_schema),
         }
     }
 

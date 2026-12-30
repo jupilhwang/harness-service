@@ -14,3 +14,4 @@ pub mod openkb;
 pub mod scheduler;
 pub mod state;
 pub mod telegram;
+pub mod vault;

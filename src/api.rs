@@ -36,6 +36,11 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/executions/{id}/cancel", post(cancel_execution))
         .route("/executions/{id}/approve", post(approve_execution))
         .route("/executors", get(list_executors))
+        .route("/vault/lint", get(get_vault_lint).post(post_vault_lint))
+        .route("/vault/analyze", post(post_vault_analyze))
+        .route("/notes/drafts", get(list_note_drafts).post(create_note_draft))
+        .route("/notes/drafts/{id}/approve", post(approve_note_draft))
+        .route("/notes/drafts/{id}/reject", post(reject_note_draft))
         .route("/overview", get(get_overview))
         .layer(middleware::from_fn_with_state(state.clone(), require_auth));
 
@@ -220,6 +225,81 @@ async fn post_notification_test(
 
 async fn list_executors(State(state): State<Arc<AppState>>) -> Json<Value> {
     Json(json!({ "executors": state.gateway.executor_names() }))
+}
+
+async fn get_vault_lint(State(state): State<Arc<AppState>>) -> Json<Value> {
+    Json(crate::vault::overview(&state.config, &state.db))
+}
+
+async fn post_vault_lint(State(state): State<Arc<AppState>>) -> Result<Json<crate::vault::VaultLint>, ApiError> {
+    crate::vault::run_lint(&state).await.map(Json).map_err(|e| api_err(500, e))
+}
+
+async fn post_vault_analyze(State(state): State<Arc<AppState>>) -> Result<Json<Value>, ApiError> {
+    crate::vault::analyze_vault(&state)
+        .await
+        .map(Json)
+        .map_err(|e| api_err(500, e))
+}
+
+#[derive(Deserialize, Default)]
+struct NoteDraftRequest {
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    content: String,
+    #[serde(default)]
+    tags: Vec<String>,
+    #[serde(default)]
+    related_to: Vec<String>,
+}
+
+async fn create_note_draft(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<NoteDraftRequest>,
+) -> Result<Json<crate::db::NoteDraft>, ApiError> {
+    crate::vault::create_note_draft(&state, &req.title, &req.content, &req.tags, &req.related_to)
+        .map(Json)
+        .map_err(|e| api_err(400, e))
+}
+
+#[derive(Deserialize)]
+struct DraftQuery {
+    #[serde(default = "default_pending")]
+    status: String,
+}
+
+fn default_pending() -> String {
+    "pending".to_string()
+}
+
+async fn list_note_drafts(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<DraftQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let drafts = state
+        .db
+        .list_note_drafts(&q.status)
+        .map_err(|e| api_err(500, e.to_string()))?;
+    Ok(Json(json!({ "status": q.status, "drafts": drafts })))
+}
+
+async fn approve_note_draft(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i64>,
+) -> Result<Json<crate::db::NoteDraft>, ApiError> {
+    crate::vault::approve_note_draft(&state, id)
+        .map(Json)
+        .map_err(|e| api_err(400, e))
+}
+
+async fn reject_note_draft(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i64>,
+) -> Result<Json<crate::db::NoteDraft>, ApiError> {
+    crate::vault::reject_note_draft(&state, id)
+        .map(Json)
+        .map_err(|e| api_err(400, e))
 }
 
 async fn get_overview(State(state): State<Arc<AppState>>) -> Json<Value> {

@@ -45,6 +45,19 @@ pub struct Review {
     pub updated_at: String,
 }
 
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct NoteDraft {
+    pub id: i64,
+    pub title: String,
+    pub content: String,
+    pub tags: Vec<String>,
+    pub related_to: Vec<String>,
+    pub status: String,
+    pub path: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
 #[derive(Serialize, Clone, Debug)]
 pub struct Promotion {
     pub label: String,
@@ -246,6 +259,22 @@ impl Db {
                 updated_at TEXT NOT NULL,
                 generation INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY (chat_id, workspace)
+            );
+            CREATE TABLE IF NOT EXISTS kv (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS note_drafts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                title TEXT NOT NULL,
+                content TEXT NOT NULL,
+                tags TEXT NOT NULL DEFAULT '[]',
+                related_to TEXT NOT NULL DEFAULT '[]',
+                status TEXT NOT NULL DEFAULT 'pending',
+                path TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
             );
             "#,
         )?;
@@ -971,5 +1000,121 @@ impl Db {
             params![kind, dedupe_key, payload, now_rfc3339()],
         )?;
         Ok(changed > 0)
+    }
+
+    pub fn kv_get(&self, key: &str) -> rusqlite::Result<Option<String>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT value FROM kv WHERE key = ?1",
+            params![key],
+            |r| r.get(0),
+        )
+        .optional()
+    }
+
+    pub fn kv_set(&self, key: &str, value: &str) -> rusqlite::Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO kv (key, value, updated_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+            params![key, value, now_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    fn row_to_note_draft(row: &rusqlite::Row<'_>) -> rusqlite::Result<NoteDraft> {
+        let tags_raw: String = row.get("tags")?;
+        let related_raw: String = row.get("related_to")?;
+        Ok(NoteDraft {
+            id: row.get("id")?,
+            title: row.get("title")?,
+            content: row.get("content")?,
+            tags: serde_json::from_str(&tags_raw).unwrap_or_default(),
+            related_to: serde_json::from_str(&related_raw).unwrap_or_default(),
+            status: row.get("status")?,
+            path: row.get("path")?,
+            created_at: row.get("created_at")?,
+            updated_at: row.get("updated_at")?,
+        })
+    }
+
+    pub fn create_note_draft(
+        &self,
+        title: &str,
+        content: &str,
+        tags: &[String],
+        related_to: &[String],
+    ) -> rusqlite::Result<NoteDraft> {
+        let conn = self.conn.lock().unwrap();
+        let now = now_rfc3339();
+        conn.execute(
+            "INSERT INTO note_drafts (title, content, tags, related_to, status, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, 'pending', ?5, ?6)",
+            params![
+                title,
+                content,
+                serde_json::to_string(tags).unwrap_or_else(|_| "[]".into()),
+                serde_json::to_string(related_to).unwrap_or_else(|_| "[]".into()),
+                now,
+                now
+            ],
+        )?;
+        let id = conn.last_insert_rowid();
+        drop(conn);
+        self.get_note_draft(id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)
+    }
+
+    pub fn get_note_draft(&self, id: i64) -> rusqlite::Result<Option<NoteDraft>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT id, title, content, tags, related_to, status, path, created_at, updated_at
+             FROM note_drafts WHERE id = ?1",
+            params![id],
+            Self::row_to_note_draft,
+        )
+        .optional()
+    }
+
+    pub fn list_note_drafts(&self, status: &str) -> rusqlite::Result<Vec<NoteDraft>> {
+        let conn = self.conn.lock().unwrap();
+        let sql = if status == "all" || status.is_empty() {
+            "SELECT id, title, content, tags, related_to, status, path, created_at, updated_at FROM note_drafts ORDER BY id DESC"
+        } else {
+            "SELECT id, title, content, tags, related_to, status, path, created_at, updated_at FROM note_drafts WHERE status = ?1 ORDER BY id DESC"
+        };
+        let mut stmt = conn.prepare(sql)?;
+        let rows: Vec<NoteDraft> = if status == "all" || status.is_empty() {
+            stmt.query_map([], Self::row_to_note_draft)?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        } else {
+            stmt.query_map(params![status], Self::row_to_note_draft)?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        Ok(rows)
+    }
+
+    pub fn update_note_draft_status(
+        &self,
+        id: i64,
+        status: &str,
+        path: Option<&str>,
+    ) -> rusqlite::Result<Option<NoteDraft>> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE note_drafts SET status = ?1, path = COALESCE(?2, path), updated_at = ?3 WHERE id = ?4",
+            params![status, path, now_rfc3339(), id],
+        )?;
+        drop(conn);
+        self.get_note_draft(id)
+    }
+
+    pub fn count_note_drafts(&self, status: &str) -> rusqlite::Result<usize> {
+        let conn = self.conn.lock().unwrap();
+        let n: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM note_drafts WHERE status = ?1",
+            params![status],
+            |r| r.get(0),
+        )?;
+        Ok(n as usize)
     }
 }

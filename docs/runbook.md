@@ -31,6 +31,13 @@
 | `HARNESS_MIN_SKILLS` | `3` | 스킬 초안 승격 임계값 |
 | `HARNESS_AUTO_IMPROVE` | `1` | `session-end` 수신 시 자동 승격(apply) 실행 |
 | `HARNESS_SCHEDULER_INTERVAL_SECS` | `3600` | 주기 작업 간격(초), `0`이면 비활성 |
+| `HARNESS_OPENKB_MEMORY_DB` | `~/.cache/openkb/memory.sqlite` | vault lint/recall용 openkb 메모리·문서 그래프 DB (read-only) |
+| `HARNESS_OPENKB_DOC_DB` | `~/.cache/openkb/index.sqlite` | vault lint 문서 수 확인용 openkb 인덱스 DB (read-only) |
+| `HARNESS_VAULT_LINT_INTERVAL_SECS` | `604800` | 주간 vault lint/triage 실행 간격(초), `0`이면 비활성 |
+| `HARNESS_UPNOTE_REFRESH_INTERVAL_SECS` | `3600` | openkb `workspace --action refresh` 실행 간격(초), `0`이면 비활성 |
+| `HARNESS_NOTE_WRITEBACK_DIR` | `~/.cache/openkb/vfs/resources/notes` | 승인된 note draft를 Markdown으로 기록할 경로 |
+| `HARNESS_VAULT_TAG_SCHEMA` | 내장 허용 목록 | 쉼표 구분 태그 allowlist/prefix(`project/*`, `*`) |
+| `HARNESS_VAULT_RELATION_SCHEMA` | 내장 허용 목록 | 쉼표 구분 relation allowlist/prefix |
 | `HARNESS_RECALL_INJECT` | 없음 | `1`이면 OpenCode session-recall이 첫 메시지에 서비스 recall(`session_start`+`before_task`)을 `<openkb-context>`로 주입(opt-in, 기본 꺼짐) |
 
 ## API 요약
@@ -96,6 +103,13 @@
 - 만료 리뷰 Telegram 알림 (중복 방지)
 - `openkb memory consolidate --json`
 - `~/.agents/bin/sync-claude-skills.sh`
+- 주기적 `openkb workspace --action refresh` (UpNote/openkb freshness; `HARNESS_UPNOTE_REFRESH_INTERVAL_SECS`)
+- 주간 vault lint (`openkb` 문서 그래프 + 메모리 그래프의 pending/forward ref, orphan docs, duplicate titles, expired verify_by, tag/relation schema violation 점검 → kv 저장 + Telegram 요약)
+- 승격된 rule/skill은 `note_drafts`에 승인 대기 초안으로 기록되며 `POST /v1/notes/drafts/{id}/approve` 시 `HARNESS_NOTE_WRITEBACK_DIR`에 frontmatter Markdown으로 기록
+
+## UpNote / 로컬 지식 그래프 경계
+
+UpNote는 클라우드 노트 앱이므로 openkb처럼 로컬 Markdown 백링크 그래프를 직접 양방향 편집하지 않는다. 현재 `openkb` UpNote connector는 원본을 VFS로 수집하는 **읽기 소스**이고, harness-service의 note write-back은 `HARNESS_NOTE_WRITEBACK_DIR`(기본 openkb VFS `resources/notes`)에 로컬 mirror를 만든다. UpNote로 다시 반영하려면 승인된 Markdown을 UpNote import 또는 별도 exporter로 옮긴다. 장기적으로는 중요 노트를 openkb VFS Markdown을 canonical로 두고 UpNote는 capture 소스로 유지하는 구성을 권장한다.
 
 이관 순서:
 1. 서비스 `serve`를 launchd에 등록한다 (`deploy/com.jhwang.harness-service.plist.example` 참고).

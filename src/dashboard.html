@@ -299,6 +299,25 @@ function render(d) {
     ${llm.error ? `<div class="error" style="margin-top:8px">${esc(llm.error)}</div>` : ""}
   `));
 
+  // Vault lint / graph quality
+  const v = d.vault || {};
+  const vl = v.latest_lint || {};
+  const up = v.upnote_refresh || {};
+  cards.push(card("Vault · Graph & Lint", v.latest_lint ? pill(true, "LINT AVAILABLE") : pill(false, "NO LINT YET", true), `
+    ${kv([
+      ["Documents", val(vl.documents)],
+      ["Doc graph", `${val(vl.doc_nodes)} nodes · ${val(vl.doc_edges)} edges`],
+      ["Pending refs", val(vl.pending_reference_count)],
+      ["Orphan docs", val(vl.orphan_docs)],
+      ["Expired reviews", val(vl.expired_verify_by)],
+      ["Tag violations", (vl.tag_violations || []).length],
+      ["Pending note drafts", val(v.pending_note_drafts, 0)],
+      ["Last lint", fmtTime(v.last_lint_run)],
+      ["UpNote refresh", up.last_at ? fmtTime(up.last_at) : "never"],
+    ])}
+    ${up.last_error ? `<div class="error" style="margin-top:8px">${esc(up.last_error)}</div>` : ""}
+  `));
+
   // Telegram
   const tg = d.telegram || {};
   cards.push(card("Telegram Bot", tg.configured ? pill(true, tg.polling ? "POLLING" : "CONFIGURED") : pill(false, "DISABLED", true), `

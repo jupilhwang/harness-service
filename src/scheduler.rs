@@ -36,6 +36,8 @@ pub fn spawn_scheduler(state: Arc<AppState>) {
             }
             consolidate(&state).await;
             sync_claude_skills(&state).await;
+            crate::vault::maybe_refresh_upnote(&state).await;
+            crate::vault::maybe_run_vault_lint(&state).await;
         }
     });
 }

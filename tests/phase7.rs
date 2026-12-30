@@ -40,6 +40,13 @@ fn test_config(dir: &std::path::Path) -> Config {
         recall_max_block_chars: 2000,
         recall_max_blocks: 24,
         recall_max_section_blocks: 8,
+        openkb_memory_db: dir.join("openkb-memory.sqlite"),
+        openkb_doc_db: dir.join("openkb-index.sqlite"),
+        vault_lint_interval_secs: 0,
+        upnote_refresh_interval_secs: 0,
+        note_writeback_dir: dir.join("notes"),
+        vault_tag_schema: vec!["*".to_string()],
+        vault_relation_schema: vec!["*".to_string()],
     }
 }
 

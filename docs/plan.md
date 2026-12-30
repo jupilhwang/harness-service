@@ -217,3 +217,15 @@ flowchart TB
 - 안전/중복 방지: 같은 Telegram chat의 job은 per-chat mutex로 직렬 실행한다. 스트리밍 최종 텍스트가 Telegram에 이미 반영된 성공 job은 종료 알림 중복 전송만 생략하며 알림 row는 기록한다. 비ACP `/v1/executions` OpenCode 호출은 기존 `opencode run <prompt>` 동작을 유지한다.
 - Rich Message: Telegram ACP 응답은 진행 중 `sendRichMessageDraft`(폴백 `sendMessageDraft`→plain edit)로 스트리밍하고 완료 시 `sendRichMessage` Markdown(최대 32k 분할)으로 확정하며, 일반 응답 하단 인라인 버튼은 붙이지 않는다. 드래프트 중지 이벤트 `stopped_message_generation`은 실행 중 job 취소로 처리하고 `callback_query`는 호환용으로 처리하며, 봇 명령 메뉴는 `setMyCommands`로 등록한다.
 - 검증: `.env` 파서/세션 매핑 단위 테스트, fake ACP stdio 스크립트와 mock Telegram HTTP API를 이용한 실시간 스트리밍·세션 이어가기·allowlist·중복 방지·Rich Message/버튼/중지 회귀 테스트, 전체 `cargo test`/`cargo build --release`/adapter 테스트 후 launchd 재시작 및 실제 `@OpenCodeJhwangBot` 왕복 확인.
+
+## Vault lint / graph quality / note write-back (2026-12-30)
+
+X 글(Karpathy-style knowledge stack)의 교훈을 harness-service에 반영: 로컬 그래프를 ground truth로 두고, 에이전트가 유용한 결과를 노트로 되돌리며, 모델이 만든 dead link/불일치 tag를 주기적으로 lint/triage한다.
+
+- 주간 vault lint job (`POST /v1/vault/lint`, scheduler interval): 문서 그래프 `pending_reference`/dangling link, orphan docs, duplicate titles, expired `verify_by`, tag/relation schema violation, pending note drafts를 점검하고 kv 저장 + Telegram 요약.
+- UpNote/openkb freshness: `openkb workspace --action refresh`를 scheduler 주기 작업에 추가하고 마지막 sync/error를 `/v1/vault/lint` 및 `/v1/overview.vault`에 노출.
+- 승인 기반 note write-back: `note_drafts`에 초안 저장(rule/skill 승격 시 자동 초안 포함), approve 시 `HARNESS_NOTE_WRITEBACK_DIR`에 frontmatter Markdown 기록, reject 시 폐기. UpNote는 읽기 소스이고 canonical 로컬 Markdown mirror는 openkb VFS에 둔다.
+- Graph-aware recall: recall packet에 관련 문서 노드의 1-hop links/backlinks와 pending reference를 포함한다.
+- 장문맥 batch: `POST /v1/vault/analyze`로 lint report 기반 `llm` job을 생성해 vault 전체 개선안을 주기적으로 검토한다.
+- Ontology validation: `HARNESS_VAULT_TAG_SCHEMA`/`HARNESS_VAULT_RELATION_SCHEMA`로 문서·메모리 태그/관계를 lint하고 note draft 생성 시 검증한다.
+- Dashboard: `/v1/overview.vault` 및 `/dashboard`에 lint/sync/draft 지표 추가.
