@@ -178,6 +178,6 @@ UpNote는 클라우드 노트 앱이므로 openkb처럼 로컬 Markdown 백링�
 
 - `HARNESS_BIND` must be loopback (`127.x`, `localhost`, `::1`) unless `HARNESS_API_TOKEN` is set; non-loopback without a token fails startup.
 - `HARNESS_WORKSPACE_ROOTS` is a required allowlist for executor workspaces. If unset it defaults to `$HOME`; empty allowlists reject workspace jobs.
-- ACP permission requests are cancelled by default. Only jobs with explicit option `"acp_permission": "allow_once"` (or `"allow"`) may select an allow option.
+- ACP permission requests default to allow for now. Set job option `"acp_permission": "reject"` (or `"deny"`) to cancel them.
 - openkb HTTP binds `127.0.0.1` only, sends no wildcard CORS headers, and optionally requires `Authorization: Bearer <OPENKB_HTTP_TOKEN>` or `x-api-token` when `OPENKB_HTTP_TOKEN` is set.
 

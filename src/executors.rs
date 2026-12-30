@@ -575,12 +575,15 @@ async fn run_acp(config: &Config, cwd: &Path, ctx: &ExecContext) -> ExecOutcome 
         .map(str::to_string);
     let prompt = ctx.job.prompt.clone();
     let cwd_str = cwd.to_string_lossy().to_string();
+    // Default allow for now; callers can opt into rejection with
+    // `"acp_permission": "reject"` (or `"deny"`).
     let allow_permissions = ctx
         .job
         .options
         .get("acp_permission")
         .and_then(Value::as_str)
-        .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "allow" | "allow_once"));
+        .map(|v| matches!(v.to_ascii_lowercase().as_str(), "allow" | "allow_once"))
+        .unwrap_or(true);
     let mut current_session_id = prior_session.clone();
 
     let mut client = AcpRunner {

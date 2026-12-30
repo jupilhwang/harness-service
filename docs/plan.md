@@ -254,7 +254,7 @@ Added after comparing PathGuided/modulator's rule, harness, and research surface
 
 - Non-loopback `HARNESS_BIND` requires a non-empty `HARNESS_API_TOKEN`; otherwise `serve` refuses to start.
 - Workspace execution is default-deny: `HARNESS_WORKSPACE_ROOTS` must be configured (env default is `$HOME`), and unset/empty roots reject workspace jobs.
-- ACP `session/request_permission` is rejected by default; auto-approval requires explicit job option `acp_permission: "allow_once"` (or `"allow"`).
+- ACP `session/request_permission` defaults to allow for now; explicit rejection is available with job option `acp_permission: "reject"` or `"deny"`.
 - OpenKB HTTP removes wildcard CORS and supports `OPENKB_HTTP_TOKEN` bearer/x-api-token auth while remaining loopback-only.
 - OpenCode adapter event queue directory/lock/file use restrictive permissions (`0700`/`0600`) and atomic writes.
 - PostgreSQL read-only keyword check finding is obsolete: openkb runtime DB ingestion module was removed in `4883a7e`.

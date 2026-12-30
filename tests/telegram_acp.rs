@@ -373,7 +373,7 @@ async fn telegram_prompt_streams_deepseek_session_and_resumes() {
         && v["configId"] == "effort"
         && v["value"] == "high"));
     assert!(trace_lines.iter().any(|v| v["event"] == "permission_reply"
-        && v.pointer("/result/outcome/outcome").and_then(Value::as_str) == Some("cancelled")));
+        && v.pointer("/result/outcome/optionId").and_then(Value::as_str) == Some("allow_once")));
 
     // 두 번째 메시지는 이전 세션 ses_fake_1을 resume 해야 한다.
     mock.queue.lock().unwrap().push(json!({
