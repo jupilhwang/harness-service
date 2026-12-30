@@ -235,3 +235,17 @@ X 글(Karpathy-style knowledge stack)의 교훈을 harness-service에 반영: �
 - 소스 수집·커넥터·플러그인(`src/collector.rs`, `src/connectors/`, `src/resources/`, `src/vfs/`)과 스킬 로더·검증·철회(`src/skills.rs`, `src/registry.rs`)를 harness-service로 이동했다. openkb의 ingest/refresh/skills/skill/skill_search 및 `openkb add`/`openkb_add`는 harness-service로 이동 안내 오류를 반환한다.
 - openkb는 문서/메모리 저장, 검색, recall, 임베딩, 그래프에 집중한다.
 - 추가 Hermes Agent 1.1 대응: per-tool approval policy(`/v1/policy`), durable job 재시도/복구, recall TTL 캐시/로그 정리(`/v1/maintenance/compact`), plugin manifest + TestHost, 스킬 레지스트리 검증/격리/철회(`/v1/skills`).
+
+## Modulator-inspired improvements (2026-12-30)
+
+Added after comparing PathGuided/modulator's rule, harness, and research surfaces:
+
+- **Rule packs** (`src/rulepack.rs`): JSON-only `harness-rule-pack/v1` packs with strict schema (unknown fields fail closed), `global < stack < project` precedence, digest (`sha256:`) trust, disabled rules, built-in detectors, allowed event/action matrix, and `tell/change/refuse/review` evaluation.
+- **Rule lifecycle** (`src/lifecycle.rs`): rules start as `candidate` and are observed silently (no actions delivered) until `pilot`/`active`; `revoked` stops execution. Tracks opportunities/deliveries/suppressions/outcomes and recommends `observe|keep|revise|drop`.
+- **Isolated verification** (`src/verification.rs`): opt-in job option `verification: true|{max_rounds,timeout_secs,executor}` runs a fresh-context reviewer on a disposable copy (skips `.git`, `target`, `node_modules`, symlinks), parses `VERDICT: PASS|FAIL`, and performs bounded repair rounds on the real workspace.
+- **Adapter capability contract** (`src/adapter.rs`): manifests declare 7 capabilities (`tell/change_input/change_output/refuse_call/refuse_finish/isolated_review/cancel_observation`); activation and hook evaluation fail closed when a required capability is missing.
+- **Failure mining** (`src/mining.rs`): clusters `error_fingerprint` counters, redacts secrets/URLs/absolute paths, normalizes volatile numbers, and creates pending note drafts for human approval.
+- **Trial registry** (`src/trials.rs`): experiments with variants, holdout flag, budget, run metrics (success/score/tokens/cost/latency), paired comparison report, and `keep|revise|drop|not_enough_runs` recommendation.
+- **Output offload** (`src/offload.rs`): large job outputs are written atomically to `HARNESS_OFFLOAD_DIR` and replaced with a bounded head/tail summary + file reference; maintenance/scheduler prune old output files.
+- API routes: `/v1/rules*`, `/v1/adapters/*`, `/v1/hooks`, `/v1/mining/run`, `/v1/trials*`; existing `/v1/maintenance/compact` also reports `outputs_pruned`.
+- Tests: unit tests in new modules + end-to-end API test covering rule trust/evaluate/activation/hook, verification, output offload, mining draft, and trial report.

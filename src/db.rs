@@ -1208,6 +1208,21 @@ impl Db {
         Ok(())
     }
 
+    pub fn kv_list_prefix(&self, prefix: &str) -> rusqlite::Result<Vec<(String, String)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt =
+            conn.prepare("SELECT key, value FROM kv WHERE key LIKE ?1 ESCAPE '\\' ORDER BY key")?;
+        let escaped = prefix
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_");
+        let pattern = format!("{escaped}%");
+        let rows = stmt.query_map(params![pattern], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        rows.collect()
+    }
+
     fn row_to_note_draft(row: &rusqlite::Row<'_>) -> rusqlite::Result<NoteDraft> {
         let tags_raw: String = row.get("tags")?;
         let related_raw: String = row.get("related_to")?;

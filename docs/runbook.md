@@ -148,3 +148,28 @@ UpNote는 클라우드 노트 앱이므로 openkb처럼 로컬 Markdown 백링�
 - 수집/커넥터/플러그인/VFS: `HARNESS_COLLECTOR_ROOT`(기본 openkb VFS), `/v1/collector/ingest`, `/v1/collector/resources`, `/v1/collector/refresh`.
 - 스킬 로더/검증/철회: `HARNESS_AGENTS_DIR/skills`, `/v1/skills`, `/v1/skills/validate`, `/v1/skills/{name}/revoke`; scheduler가 주기적으로 무효 스킬을 `.quarantine`으로 격리한다.
 - 승인 정책: `HARNESS_APPROVAL_POLICY_JSON` 또는 `/v1/policy`; durable 재시도는 job 옵션 `durable:true`,`max_attempts`, 재시도 backoff `HARNESS_RETRY_BACKOFF_SECS`; recall 캐시 `HARNESS_RECALL_CACHE_TTL_SECS`.
+
+## Modulator-inspired controls (2026-12-30)
+
+추가 환경 변수:
+
+| 변수 | 기본값 | 설명 |
+|---|---|---|
+| `HARNESS_OFFLOAD_DIR` | `~/.local/state/harness-service/outputs` | 대용량 job 출력 파일 저장 디렉토리 |
+| `HARNESS_OFFLOAD_THRESHOLD_CHARS` | `16000` | 이 문자 수를 넘는 출력은 파일로 offload하고 요약/참조 반환 |
+| `HARNESS_VERIFICATION_MAX_ROUNDS` | `1` | isolated verification 기본 repair 라운드 수 (최대 3) |
+| `HARNESS_FAILURE_MIN_OCCURRENCES` | `2` | failure mining 최소 반복 횟수 |
+
+추가 API:
+
+- `GET /v1/rules`, `POST /v1/rules/validate`, `POST /v1/rules/trust`, `POST /v1/rules/evaluate`, `GET /v1/rules/lifecycle`, `POST /v1/rules/lifecycle/{pack_id}/{rule_id}`
+- `POST/GET /v1/adapters/capabilities`, `POST /v1/adapters/activate`, `POST /v1/hooks`
+- `POST /v1/mining/run`
+- `POST/GET /v1/trials`, `GET /v1/trials/{id}`, `POST /v1/trials/{id}/runs`, `GET /v1/trials/{id}/report`
+
+운영 규칙:
+
+- 새 규칙 팩은 `rules/validate` → `rules/trust` 후 lifecycle status가 `candidate`이면 silent 관찰만 하고 action을 전달하지 않는다. 검증 후 `pilot`/`active`로 승격한다.
+- Adapter는 `/v1/adapters/capabilities`에 7개 capability를 등록해야 하며, 요청한 규칙에 필요한 capability가 없으면 `/v1/adapters/activate`와 `/v1/hooks`가 409로 fail-closed 한다.
+- `POST /v1/mining/run`은 기본 dry-run이며 `apply: true`일 때만 redacted/generalized note draft를 생성한다. 초안은 기존 note draft 승인 절차로 검토한다.
+- `POST /v1/maintenance/compact`와 스케줄러는 recall cache, 오래된 job log/event, 오래된 offload 파일을 정리한다.

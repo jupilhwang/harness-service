@@ -406,9 +406,6 @@ impl Gateway {
         self.db
             .configure_job_durability(&job.id, durable, max_attempts)
             .map_err(internal)?;
-        self.db
-            .configure_job_durability(&job.id, durable, max_attempts)
-            .map_err(internal)?;
         if status == "queued" {
             self.spawn_job(id);
             // reload to reflect queued state (status already queued)
@@ -737,7 +734,7 @@ async fn run_job(
         .and_then(Value::as_u64)
         .unwrap_or(config.features.default_max_attempts as u64)
         .clamp(1, 100) as u32;
-    let outcome = match executors.get(&job.executor) {
+    let mut outcome = match executors.get(&job.executor) {
         Some(executor) => {
             executor
                 .run(ExecContext {
@@ -749,6 +746,22 @@ async fn run_job(
         }
         None => ExecOutcome::failed(format!("executor '{}' is not registered", job.executor)),
     };
+    if outcome.status == "succeeded" && crate::verification::requested(&job.options).is_some() {
+        match crate::verification::run_stage(&executors, &config, &db, &job, &outcome).await {
+            Ok(()) => {
+                let _ = db.add_job_log(&job_id, "verification", "isolated verification passed");
+            }
+            Err(err) => {
+                let _ = db.add_job_log(
+                    &job_id,
+                    "verification",
+                    &format!("verification failed: {err}"),
+                );
+                outcome.status = "failed".to_string();
+                outcome.error = Some(err);
+            }
+        }
+    }
     if let (Some(chat_id), Some(sid)) = (tg_chat_id, outcome.session_id.as_deref()) {
         if !sid.is_empty() {
             let _ = db.set_telegram_session(
@@ -758,6 +771,22 @@ async fn run_job(
                 session_generation,
             );
         }
+    }
+    if let Ok(Some(summary)) = crate::offload::maybe_offload(
+        &config.features.offload_dir,
+        &job_id,
+        &outcome.output,
+        config.features.offload_threshold_chars,
+    ) {
+        let _ = db.add_job_log(
+            &job_id,
+            "offload",
+            &format!(
+                "full output stored ({} chars); result keeps bounded head/tail reference",
+                outcome.output.chars().count()
+            ),
+        );
+        outcome.output = summary;
     }
     if let Some(output) = Some(outcome.output.as_str()).filter(|o| !o.trim().is_empty()) {
         for line in output.lines().take(400) {

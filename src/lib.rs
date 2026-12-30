@@ -27,3 +27,11 @@ pub mod policy;
 pub mod plugin;
 
 pub mod registry;
+
+pub mod adapter;
+pub mod lifecycle;
+pub mod mining;
+pub mod offload;
+pub mod rulepack;
+pub mod trials;
+pub mod verification;

@@ -97,3 +97,14 @@
 - [x] skill registry validation/quarantine/revocation
 - 검증: harness worktree `cargo test` 전체 통과(94 lib + integration), openkb worktree `cargo test` 전체 통과(732 lib, 1 ignored)
 - 변경은 worktree 브랜치에 있으며 사용자 명시 요청 전까지 커밋/푸시하지 않음.
+
+## 2026-12-30 — Modulator-inspired improvements 1-7
+- Baseline: `89d90bf`
+- [x] 1 rule pack schema/trust/evaluate
+- [x] 2 silent trial lifecycle
+- [x] 3 isolated verification stage
+- [x] 4 adapter capability contract
+- [x] 5 failure mining/draft pipeline
+- [x] 6 trial registry
+- [x] 7 output offload/compaction
+- [x] verification + docs

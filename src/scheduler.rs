@@ -61,6 +61,13 @@ pub fn spawn_scheduler(state: Arc<AppState>) {
                     tracing::info!("[scheduler] quarantined skills: {:?}", q);
                 }
             }
+            let pruned_outputs = crate::offload::purge_old_outputs(
+                &state.config.features.offload_dir,
+                state.config.features.maintenance_retention_days,
+            );
+            if pruned_outputs > 0 {
+                tracing::info!("[scheduler] pruned {pruned_outputs} old output files");
+            }
         }
     });
 }

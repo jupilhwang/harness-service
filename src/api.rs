@@ -55,6 +55,26 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/skills/{name}/revoke", post(skills_revoke))
         .route("/plugins", get(plugins_get))
         .route("/maintenance/compact", post(maintenance_compact))
+        .route("/rules", get(rules_get))
+        .route("/rules/validate", post(rules_validate))
+        .route("/rules/trust", post(rules_trust))
+        .route("/rules/evaluate", post(rules_evaluate))
+        .route("/rules/lifecycle", get(rules_lifecycle))
+        .route(
+            "/rules/lifecycle/{pack_id}/{rule_id}",
+            post(rules_lifecycle_set),
+        )
+        .route(
+            "/adapters/capabilities",
+            post(adapters_register).get(adapters_get),
+        )
+        .route("/adapters/activate", post(adapters_activate))
+        .route("/hooks", post(hooks_evaluate))
+        .route("/mining/run", post(mining_run))
+        .route("/trials", get(trials_list).post(trials_create))
+        .route("/trials/{id}", get(trials_get))
+        .route("/trials/{id}/runs", post(trials_add_run))
+        .route("/trials/{id}/report", get(trials_report))
         .layer(middleware::from_fn_with_state(state.clone(), require_auth));
 
     let mcp = Router::new()
@@ -558,7 +578,335 @@ async fn maintenance_compact(State(state): State<Arc<AppState>>) -> Result<Json<
         .db
         .purge_old_logs(&cutoff)
         .map_err(|err| api_err(500, err.to_string()))?;
+    let outputs = crate::offload::purge_old_outputs(
+        &state.config.features.offload_dir,
+        state.config.features.maintenance_retention_days,
+    );
     Ok(Json(
-        json!({"status": "ok", "cache_purged": cache, "logs_pruned": logs}),
+        json!({"status": "ok", "cache_purged": cache, "logs_pruned": logs, "outputs_pruned": outputs}),
     ))
+}
+
+fn parse_rule_pack_body(body: Value) -> Result<crate::rulepack::RulePack, String> {
+    let pack_value = body.get("pack").cloned().unwrap_or(body);
+    serde_json::from_value::<crate::rulepack::RulePack>(pack_value)
+        .map_err(|e| format!("invalid rule pack: {e}"))
+}
+
+async fn rules_get(State(state): State<Arc<AppState>>) -> Result<Json<Value>, ApiError> {
+    let packs = crate::rulepack::list_store(&state.db).map_err(|e| api_err(500, e))?;
+    let metrics: Vec<Value> = crate::lifecycle::list_metrics(&state.db)
+        .into_iter()
+        .map(|m| {
+            let recommendation = crate::lifecycle::recommendation(&m);
+            let mut value = serde_json::to_value(&m).unwrap_or_else(|_| json!({}));
+            value["recommendation"] = json!(recommendation);
+            value
+        })
+        .collect();
+    Ok(Json(
+        json!({"status": "ok", "packs": packs, "lifecycle": metrics}),
+    ))
+}
+
+async fn rules_validate(
+    State(_state): State<Arc<AppState>>,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    match parse_rule_pack_body(body) {
+        Ok(pack) => {
+            let errors = crate::rulepack::validate_pack(&pack);
+            let digest = crate::rulepack::canonical_digest(&pack);
+            Json(json!({"valid": errors.is_empty(), "errors": errors, "digest": digest}))
+        }
+        Err(err) => Json(json!({"valid": false, "errors": [err], "digest": null})),
+    }
+}
+
+async fn rules_trust(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let pack = parse_rule_pack_body(body).map_err(|e| api_err(422, e))?;
+    match crate::rulepack::trust_pack(&state.db, &pack) {
+        Ok(stored) => Ok(Json(json!({"status": "ok", "pack": stored}))),
+        Err(errors) => Err(api_err(
+            422,
+            format!("rule pack rejected: {}", errors.join("; ")),
+        )),
+    }
+}
+
+#[derive(Deserialize)]
+struct RuleEvaluateRequest {
+    #[serde(flatten)]
+    input: crate::rulepack::RuleInput,
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default)]
+    outcome: Option<String>,
+}
+
+async fn rules_evaluate(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<RuleEvaluateRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let mode = req.mode.as_deref().unwrap_or("active");
+    let result = crate::lifecycle::evaluate(&state.db, &req.input, mode, req.outcome.as_deref())
+        .map_err(|e| api_err(500, e))?;
+    let rendered = crate::rulepack::render_templates(&result.delivered, &req.input.facts);
+    Ok(Json(json!({
+        "status": "ok",
+        "decision": result.evaluation.decision,
+        "matches": result.delivered,
+        "observed": result.observed,
+        "rendered": rendered
+    })))
+}
+
+async fn rules_lifecycle(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let entries: Vec<Value> = crate::lifecycle::list_metrics(&state.db)
+        .into_iter()
+        .map(|m| {
+            let recommendation = crate::lifecycle::recommendation(&m);
+            let mut value = serde_json::to_value(&m).unwrap_or_else(|_| json!({}));
+            value["recommendation"] = json!(recommendation);
+            value
+        })
+        .collect();
+    Json(json!({"status": "ok", "metrics": entries}))
+}
+
+#[derive(Deserialize)]
+struct LifecycleStatusRequest {
+    status: String,
+}
+
+async fn rules_lifecycle_set(
+    State(state): State<Arc<AppState>>,
+    Path((pack_id, rule_id)): Path<(String, String)>,
+    Json(req): Json<LifecycleStatusRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let metric = crate::lifecycle::set_status(&state.db, &pack_id, &rule_id, &req.status)
+        .map_err(|e| api_err(400, e))?;
+    let recommendation = crate::lifecycle::recommendation(&metric);
+    Ok(Json(
+        json!({"status": "ok", "metric": metric, "recommendation": recommendation}),
+    ))
+}
+
+async fn adapters_get(State(state): State<Arc<AppState>>) -> Json<Value> {
+    Json(json!({"status": "ok", "adapters": crate::adapter::list(&state.db)}))
+}
+
+async fn adapters_register(
+    State(state): State<Arc<AppState>>,
+    Json(manifest): Json<crate::adapter::AdapterManifest>,
+) -> Result<Json<Value>, ApiError> {
+    crate::adapter::register(&state.db, &manifest).map_err(|errs| {
+        api_err(
+            422,
+            format!("invalid adapter manifest: {}", errs.join("; ")),
+        )
+    })?;
+    Ok(Json(json!({"status": "ok", "adapter": manifest})))
+}
+
+#[derive(Deserialize)]
+struct AdapterActivateRequest {
+    adapter_id: String,
+    #[serde(default)]
+    pack_ids: Option<Vec<String>>,
+}
+
+async fn adapters_activate(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<AdapterActivateRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let manifest = crate::adapter::get(&state.db, &req.adapter_id)
+        .ok_or_else(|| api_err(404, format!("adapter '{}' not registered", req.adapter_id)))?;
+    let mut packs = crate::rulepack::trusted_packs(&state.db);
+    if let Some(ids) = req.pack_ids.as_deref() {
+        packs.retain(|p| ids.iter().any(|id| id == &p.pack_id));
+    }
+    let check = crate::adapter::validate_activation(&manifest, &packs);
+    if !check.ok {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(json!({"error": "capability activation refused", "check": check})),
+        ));
+    }
+    Ok(Json(json!({"status": "ok", "check": check})))
+}
+
+#[derive(Deserialize)]
+struct HookRequest {
+    adapter_id: String,
+    #[serde(flatten)]
+    eval: RuleEvaluateRequest,
+}
+
+async fn hooks_evaluate(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<HookRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let manifest = crate::adapter::get(&state.db, &req.adapter_id)
+        .ok_or_else(|| api_err(404, format!("adapter '{}' not registered", req.adapter_id)))?;
+    let packs = crate::rulepack::trusted_packs(&state.db);
+    let evaluation = crate::rulepack::evaluate(&packs, &req.eval.input);
+    let mut missing = Vec::new();
+    for matched in &evaluation.matches {
+        let capability =
+            crate::adapter::capability_for_match(&req.eval.input.event, &matched.action);
+        if !manifest.capabilities.supports(capability) {
+            missing.push(format!(
+                "{}:{} requires capability '{}'",
+                matched.pack_id, matched.rule_id, capability
+            ));
+        }
+    }
+    if !missing.is_empty() {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(json!({"error": "adapter capability check failed", "errors": missing})),
+        ));
+    }
+    let mode = req.eval.mode.as_deref().unwrap_or("active");
+    let result = crate::lifecycle::evaluate(
+        &state.db,
+        &req.eval.input,
+        mode,
+        req.eval.outcome.as_deref(),
+    )
+    .map_err(|e| api_err(500, e))?;
+    let rendered = crate::rulepack::render_templates(&result.delivered, &req.eval.input.facts);
+    Ok(Json(json!({
+        "status": "ok",
+        "decision": result.evaluation.decision,
+        "matches": result.delivered,
+        "observed": result.observed,
+        "rendered": rendered
+    })))
+}
+
+#[derive(Deserialize, Default)]
+struct MiningRunRequest {
+    #[serde(default)]
+    apply: bool,
+    #[serde(default)]
+    min_occurrences: Option<usize>,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+async fn mining_run(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<MiningRunRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let min_occurrences = req
+        .min_occurrences
+        .unwrap_or(state.config.features.failure_min_occurrences)
+        .max(1);
+    let limit = req.limit.unwrap_or(20).clamp(1, 100);
+    let report = crate::mining::run(&state, req.apply, min_occurrences, limit)
+        .map_err(|e| api_err(400, e))?;
+    Ok(Json(json!({"status": "ok", "report": report})))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TrialCreateRequest {
+    name: String,
+    #[serde(default)]
+    hypothesis: String,
+    #[serde(default)]
+    variants: Vec<String>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    metric: Option<String>,
+    #[serde(default)]
+    holdout: bool,
+    #[serde(default)]
+    budget_usd: Option<f64>,
+}
+
+async fn trials_create(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<TrialCreateRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let exp = crate::trials::create(
+        &state.db,
+        req.name,
+        req.hypothesis,
+        req.variants,
+        req.model,
+        req.metric,
+        req.holdout,
+        req.budget_usd,
+    )
+    .map_err(|e| api_err(400, e))?;
+    Ok(Json(json!({"status": "ok", "experiment": exp})))
+}
+
+async fn trials_list(State(state): State<Arc<AppState>>) -> Json<Value> {
+    Json(json!({"status": "ok", "experiments": crate::trials::list(&state.db)}))
+}
+
+async fn trials_get(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<u64>,
+) -> Result<Json<Value>, ApiError> {
+    let experiment = crate::trials::get(&state.db, id)
+        .ok_or_else(|| api_err(404, format!("experiment {id} not found")))?;
+    Ok(Json(json!({"status": "ok", "experiment": experiment})))
+}
+
+#[derive(Deserialize)]
+struct TrialRunRequest {
+    variant: String,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    holdout: bool,
+    success: bool,
+    #[serde(default)]
+    score: Option<f64>,
+    #[serde(default)]
+    tokens: Option<u64>,
+    #[serde(default)]
+    cost_usd: Option<f64>,
+    #[serde(default)]
+    latency_ms: Option<u64>,
+    #[serde(default)]
+    notes: Option<String>,
+}
+
+async fn trials_add_run(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<u64>,
+    Json(req): Json<TrialRunRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let run = crate::trials::ExperimentRun {
+        variant: req.variant,
+        model: req.model,
+        holdout: req.holdout,
+        success: req.success,
+        score: req.score,
+        tokens: req.tokens,
+        cost_usd: req.cost_usd,
+        latency_ms: req.latency_ms,
+        notes: req.notes,
+        created_at: crate::db::now_rfc3339(),
+    };
+    let experiment = crate::trials::add_run(&state.db, id, run).map_err(|e| api_err(400, e))?;
+    Ok(Json(json!({"status": "ok", "experiment": experiment})))
+}
+
+async fn trials_report(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<u64>,
+) -> Result<Json<Value>, ApiError> {
+    let report = crate::trials::report(&state.db, id).map_err(|e| api_err(404, e))?;
+    Ok(Json(json!({"status": "ok", "report": report})))
 }

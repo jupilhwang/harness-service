@@ -50,6 +50,10 @@ pub struct FeatureConfig {
     pub recall_cache_ttl_secs: u64,
     pub maintenance_retention_days: u64,
     pub revoked_skills: Vec<String>,
+    pub offload_dir: PathBuf,
+    pub offload_threshold_chars: usize,
+    pub verification_max_rounds: u32,
+    pub failure_min_occurrences: usize,
 }
 
 impl FeatureConfig {
@@ -63,6 +67,10 @@ impl FeatureConfig {
             recall_cache_ttl_secs: 300,
             maintenance_retention_days: 30,
             revoked_skills: Vec::new(),
+            offload_dir: dir.join("outputs"),
+            offload_threshold_chars: 16_000,
+            verification_max_rounds: 1,
+            failure_min_occurrences: 2,
         }
     }
 
@@ -89,6 +97,13 @@ impl FeatureConfig {
             recall_cache_ttl_secs: env_parse("HARNESS_RECALL_CACHE_TTL_SECS", 300u64),
             maintenance_retention_days: env_parse("HARNESS_MAINTENANCE_RETENTION_DAYS", 30u64),
             revoked_skills: split_list(env_nonempty("HARNESS_REVOKED_SKILLS")),
+            offload_dir: env_nonempty("HARNESS_OFFLOAD_DIR")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| home.join(".local/state/harness-service/outputs")),
+            offload_threshold_chars: env_parse("HARNESS_OFFLOAD_THRESHOLD_CHARS", 16_000usize)
+                .max(256),
+            verification_max_rounds: env_parse("HARNESS_VERIFICATION_MAX_ROUNDS", 1u32).min(3),
+            failure_min_occurrences: env_parse("HARNESS_FAILURE_MIN_OCCURRENCES", 2usize).max(1),
         }
     }
 }

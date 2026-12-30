@@ -887,3 +887,229 @@ async fn vault_lint_note_draft_and_analyze_endpoints_work() {
     assert!(overview["vault"]["latest_lint"].is_object());
     assert_eq!(overview["vault"]["pending_note_drafts"], 0);
 }
+
+#[tokio::test]
+async fn modulator_inspired_endpoints_work_end_to_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = base_config(dir.path());
+    // Fake model: reviewer requests get a deterministic verdict, others a long output.
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(|Json(body): Json<Value>| async move {
+            let prompt = body
+                .pointer("/messages/0/content")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let content = if prompt.contains("independent reviewer") {
+                "reviewed\nVERDICT: PASS".to_string()
+            } else {
+                "normal output that is deliberately longer than the offload threshold".to_string()
+            };
+            Json(json!({"choices": [{"message": {"content": content}}]}))
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    cfg.llm_base_url = Some(format!("http://{addr}/v1"));
+    cfg.llm_model = Some("fake".into());
+    cfg.features.offload_threshold_chars = 10;
+    let workspace = dir.path().join("work");
+    fs::create_dir_all(&workspace).unwrap();
+    fs::write(workspace.join("note.txt"), "hello").unwrap();
+    let (base, _state, client) = start_service(cfg).await;
+
+    // 1+2+4: rule trust/evaluate, silent candidate, activation, adapter check, hook.
+    let pack = json!({
+        "pack_id": "team-rules",
+        "layer": "project",
+        "version": "1.0.0",
+        "owner": "test",
+        "rules": [{"id": "hello-rule", "when": {"event": "start"}, "do": {"tell": "hello {rule_id}"}}]
+    });
+    let invalid = client
+        .post(format!("{base}/v1/rules/validate"))
+        .json(&json!({"pack_id": "bad"}))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(invalid["valid"], false, "invalid={invalid}");
+    let validated = client
+        .post(format!("{base}/v1/rules/validate"))
+        .json(&json!({"pack": pack}))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(validated["valid"], true, "validated={validated}");
+    let trusted = client
+        .post(format!("{base}/v1/rules/trust"))
+        .json(&json!({"pack": pack}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(trusted.status(), 200);
+    let silent = client
+        .post(format!("{base}/v1/rules/evaluate"))
+        .json(&json!({"event": "start", "role": "chat"}))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(
+        silent["matches"].as_array().unwrap().len(),
+        0,
+        "silent={silent}"
+    );
+    assert_eq!(silent["observed"][0], "hello-rule");
+    let activated = client
+        .post(format!("{base}/v1/rules/lifecycle/team-rules/hello-rule"))
+        .json(&json!({"status": "active"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(activated.status(), 200);
+    let active = client
+        .post(format!("{base}/v1/rules/evaluate"))
+        .json(&json!({"event": "start", "role": "chat", "outcome": "success"}))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(
+        active["matches"].as_array().unwrap().len(),
+        1,
+        "active={active}"
+    );
+    assert_eq!(active["rendered"][0], "hello hello-rule");
+    client
+        .post(format!("{base}/v1/adapters/capabilities"))
+        .json(&json!({"adapter_id": "opencode", "adapter_version": "1.0.0", "capabilities": {"tell": true}}))
+        .send().await.unwrap();
+    let cap = client
+        .post(format!("{base}/v1/adapters/activate"))
+        .json(&json!({"adapter_id": "opencode"}))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(cap["status"], "ok", "cap={cap}");
+    let hook = client
+        .post(format!("{base}/v1/hooks"))
+        .json(&json!({"adapter_id": "opencode", "event": "start", "role": "chat"}))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(hook["status"], "ok", "hook={hook}");
+    assert_eq!(hook["decision"], "tell");
+
+    // 3+7: isolated verification passes and large output is offloaded.
+    let exec = client
+        .post(format!("{base}/v1/executions"))
+        .json(&json!({
+            "prompt": "do work",
+            "executor": "llm",
+            "workspace": workspace.to_string_lossy(),
+            "options": {"verification": {"max_rounds": 1}}
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    let job_id = exec["job"]["id"].as_str().unwrap().to_string();
+    let done = wait_job(&client, &base, &job_id).await;
+    assert_eq!(done["job"]["status"], "succeeded", "done={done}");
+    let result = done["job"]["result"].as_str().unwrap_or("");
+    assert!(result.contains("output offloaded"), "result={result}");
+    assert!(
+        std::path::Path::new(&format!("{}/outputs/{}.txt", dir.path().display(), job_id)).exists()
+    );
+
+    // 5: failure mining creates a redacted review draft.
+    let events = json!({"events": [
+        {"event_id": "m1", "type": "tool-error", "tool": "bash", "target": "/Users/x/proj/a.rs", "error": "failed token sk-abcdefghijkl at line 42"},
+        {"event_id": "m2", "type": "tool-error", "tool": "bash", "target": "/Users/x/proj/a.rs", "error": "failed token sk-abcdefghijkl at line 42"}
+    ]});
+    let _ = client
+        .post(format!("{base}/v1/events"))
+        .json(&events)
+        .send()
+        .await
+        .unwrap();
+    let mined = client
+        .post(format!("{base}/v1/mining/run"))
+        .json(&json!({"apply": true, "min_occurrences": 1}))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert!(
+        !mined["report"]["clusters"].as_array().unwrap().is_empty(),
+        "mined={mined}"
+    );
+    assert!(mined["report"]["clusters"][0]["error"]
+        .as_str()
+        .unwrap()
+        .contains("redacted"));
+    assert!(
+        !mined["report"]["drafts"].as_array().unwrap().is_empty(),
+        "mined={mined}"
+    );
+
+    // 6: trial registry + paired report.
+    let exp = client
+        .post(format!("{base}/v1/trials"))
+        .json(&json!({"name": "gate", "variants": ["baseline", "verify"], "holdout": true}))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    let id = exp["experiment"]["id"].as_u64().unwrap();
+    for (variant, success, score) in [
+        ("baseline", false, 0.2),
+        ("baseline", false, 0.3),
+        ("verify", true, 0.8),
+        ("verify", true, 0.9),
+    ] {
+        client
+            .post(format!("{base}/v1/trials/{id}/runs"))
+            .json(&json!({"variant": variant, "success": success, "score": score}))
+            .send()
+            .await
+            .unwrap();
+    }
+    let report = client
+        .get(format!("{base}/v1/trials/{id}/report"))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(
+        report["report"]["recommendation"], "keep",
+        "report={report}"
+    );
+}
