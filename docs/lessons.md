@@ -50,3 +50,8 @@
 - 실수: 사용자가 기존 세션을 열어달라고 했을 때 DB에서 최신 메시지만 조회해 보여주고, 실제 세션 전환/오픈을 시도하지 않았다.
 - 규칙: 세션 열기 요청은 가능한 UI/API/CLI 전환 경로를 먼저 시도하고, 에이전트 프로세스에서 UI 전환이 불가능하면 제약을 먼저 설명한 뒤 열기 명령을 제시한다.
 
+## 2026-12-31 — macOS 대소문자 비구분 workspace 경로 혼동
+
+- 실수: `/Users/jhwang/Works/test/crypto`처럼 대문자 경로로 작업 경로를 표기해 사용자가 실제 workspace가 `/Users/jhwang/works/test/crypto`임을 정정했다.
+- 규칙: 작업 전 `pwd -P`/`git rev-parse --show-toplevel`로 canonical 경로를 확인하고, macOS 대소문자 비구분 파일시스템이어도 소문자 `works` 경로를 명령·보고에 사용한다.
+
