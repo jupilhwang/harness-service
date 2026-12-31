@@ -1,5 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+
+use regex::Regex;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -493,16 +495,139 @@ pub struct ImproveReport {
     pub errors: Vec<String>,
 }
 
-fn render_rule_components(group: &Counter) -> (String, String) {
+fn collect_error_text(value: &serde_json::Value, parts: &mut Vec<String>) {
+    match value {
+        serde_json::Value::String(text) => parts.push(text.clone()),
+        serde_json::Value::Array(items) => {
+            for item in items {
+                collect_error_text(item, parts);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            if let Some(text) = map.get("text").and_then(Value::as_str) {
+                parts.push(text.to_string());
+                return;
+            }
+            if let Some(text) = map.get("content").and_then(Value::as_str) {
+                parts.push(text.to_string());
+                return;
+            }
+            if let Some(text) = map.get("output").and_then(Value::as_str) {
+                parts.push(text.to_string());
+                return;
+            }
+            for child in map.values() {
+                collect_error_text(child, parts);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn extract_error_text(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('[') || trimmed.starts_with('{') {
+        if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
+            let mut parts = Vec::new();
+            collect_error_text(&value, &mut parts);
+            if !parts.is_empty() {
+                return parts.join("\n");
+            }
+        }
+    }
+    raw.to_string()
+}
+
+fn redact_rule_paths(text: &str) -> String {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(r#"(?:/Users|/home|/private|/var/folders|/tmp|/opt|/workspace)/[^\s"'`\)\]]+|[A-Za-z]:\\[^\s"'`\)\]]+"#)
+            .expect("valid path redaction regex")
+    });
+    re.replace_all(text, "<path>").to_string()
+}
+
+fn failure_line_hint(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    [
+        "error", "failed", "failure", "panic", "exception", "fatal", "denied",
+        "not found", "exit code", "exit status", "assertion", "cannot find",
+        "timed out", "permission",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+/// Reduce raw tool output to a concise, generalized error line; reject content
+/// dumps and source/skill/file-reading outputs that are not actionable errors.
+pub(crate) fn sanitize_rule_error(raw: &str) -> Option<String> {
+    let text = extract_error_text(raw);
+    let lower_text = text.to_ascii_lowercase();
+    if text.trim_start().starts_with("Read file ")
+        || lower_text.contains("<skill_content")
+        || lower_text.contains("openkb:auto-rules")
+        || lower_text.contains("errorpattern_auto_")
+        || lower_text.contains("\"type\":\"text\"")
+    {
+        return None;
+    }
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    let chosen = lines
+        .iter()
+        .find(|line| failure_line_hint(line))
+        .copied()
+        .or_else(|| lines.first().copied())?;
+    let clean = one_line(&redact_rule_paths(chosen), 160);
+    if clean.chars().count() < 12 {
+        return None;
+    }
+    let braces = clean.matches('{').count() + clean.matches('}').count();
+    let code_like = [
+        "const ",
+        "let ",
+        "fn ",
+        "pub ",
+        "use ",
+        "import ",
+        "def ",
+        "class ",
+        "//",
+        "/*",
+    ]
+    .iter()
+    .any(|prefix| clean.starts_with(prefix));
+    let numbered_source_line = Regex::new(r"^\d+:").is_ok_and(|re| re.is_match(&clean));
+    if braces > 4
+        || clean.contains("\\n")
+        || clean.contains("<!--")
+        || clean.contains("\"type\":")
+        || clean.starts_with("///")
+        || clean.contains("pub fn ")
+        || clean.contains("use std::")
+        || clean.contains("fn main")
+        || code_like
+        || numbered_source_line
+        || (clean.contains(" = ") && clean.ends_with(';'))
+    {
+        return None;
+    }
+    Some(clean)
+}
+
+fn render_rule_components(group: &Counter) -> Option<(String, String, String)> {
     let tool = one_line(&group.tool, 60);
-    let target = one_line(&group.target, 120);
-    let error = one_line(&group.error, 240);
+    let target = one_line(&redact_rule_paths(&group.target), 120);
+    let error = sanitize_rule_error(&group.error)?;
     let rule = format!("Before retrying {tool} on {target}, address: {error}");
     let content = format!(
         "Trigger: {tool} on {target}\nMistake: {error}\nRule: {rule}\nEvidence: {} recorded failures ({})",
         group.failures, group.key
     );
-    (rule, content)
+    Some((rule, content, error))
 }
 
 pub async fn run_improve(state: &AppState, apply: bool) -> Result<ImproveReport, String> {
@@ -521,7 +646,9 @@ pub async fn run_improve(state: &AppState, apply: bool) -> Result<ImproveReport,
     for group in counters.into_iter().filter(|c| c.failures >= min_errors) {
         let fp = sanitize_fingerprint(&group.key);
         let label = format!("ErrorPattern_Auto_{fp}");
-        let (rule, content) = render_rule_components(&group);
+        let Some((rule, content, clean_error)) = render_rule_components(&group) else {
+            continue;
+        };
         let prediction = format!(
             "Auto-learned rule '{}' prevents repeated failures of '{}' on '{}' within 14 days.",
             label,
@@ -620,8 +747,8 @@ pub async fn run_improve(state: &AppState, apply: bool) -> Result<ImproveReport,
             fingerprint: fp,
             label,
             tool: group.tool,
-            target: group.target,
-            error: group.error,
+            target: redact_rule_paths(&group.target),
+            error: clean_error,
             count: group.failures,
             rule,
             content,
@@ -773,8 +900,11 @@ pub async fn run_improve(state: &AppState, apply: bool) -> Result<ImproveReport,
         report.skills.push(candidate);
     }
 
-    if apply && !report.rules.is_empty() {
+    if apply {
         let mut section = String::from("## Auto-learned rules (harness-service)\n\n");
+        if report.rules.is_empty() {
+            section.push_str("- (no high-confidence auto-learned rules yet)\n");
+        }
         for rule in &report.rules {
             section.push_str(&format!(
                 "- {} (evidence: {}× `{}`)\n",
@@ -1588,3 +1718,29 @@ pub async fn notify_due_reviews(state: &AppState) {
 
 /// Used by status/reviews only; keeps Job/Review types exported for handlers.
 pub type JobList = Vec<Job>;
+
+#[cfg(test)]
+mod rule_quality_tests {
+    use super::sanitize_rule_error;
+
+    #[test]
+    fn rejects_wrapped_source_and_skill_dumps() {
+        let read_dump = r#"[{"type":"text","text":"Read file /Users/alice/project/src/lib.rs, lines 1-20\n1: use std::fs;"}]"#;
+        assert_eq!(sanitize_rule_error(read_dump), None);
+        let skill_dump = r#"[{"type":"text","text":"<skill_content name=\"pdca\">Error: not a failure</skill_content>"}]"#;
+        assert_eq!(sanitize_rule_error(skill_dump), None);
+        let source = "const error_fingerprint = something;";
+        assert_eq!(sanitize_rule_error(source), None);
+    }
+
+    #[test]
+    fn keeps_concise_error_and_redacts_absolute_paths() {
+        let raw = r#"[{"type":"text","text":"error[E0425]: cannot find value in /Users/alice/project/src/main.rs"}]"#;
+        let cleaned = sanitize_rule_error(raw).unwrap();
+        assert!(cleaned.contains("E0425"));
+        assert!(cleaned.contains("<path>"));
+        assert!(!cleaned.contains("/Users/alice"));
+        assert!(sanitize_rule_error("Command failed: npm test -- --watch").is_some());
+    }
+}
+

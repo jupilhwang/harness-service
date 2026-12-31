@@ -189,3 +189,9 @@ UpNote는 클라우드 노트 앱이므로 openkb처럼 로컬 Markdown 백링�
 - openkb `/vfs/sync`는 변경된 VFS 문서만 incremental FTS/vector/graph 업데이트하고 in-memory documents/BM25를 재적재합니다.
 - 세션 이벤트/메모리는 별도 경로(`/v1/events` → engine counters/traces/promotions → OpenKb memory write)로 흐릅니다.
 
+## Self-improvement 품질 점검 (2027-01-02)
+
+- 자동 규칙은 raw JSON/소스/skill 덤프를 승격하지 않도록 품질 게이트를 통과한 간결한 실패 줄만 사용하며 절대경로는 `<path>`로 redaction됩니다.
+- `improve --apply`는 현재 유효한 규칙만으로 `AGENTS.md` auto-rules 섹션을 전체 재작성합니다. 오염된 과거 규칙은 결과에서 빠지고 `scheduler:last_run`으로 주기 실행 여부를 확인할 수 있습니다.
+- OpenCode plugin `detectErrorSnippet`은 성공 출력의 일반 문자열/JSON content block을 오류로 오인하지 않고 `Error:`/`error[E...]`/`Command failed`/`FAILED` 등 명시적 실패 줄과 read-only tool 제외를 사용합니다.
+

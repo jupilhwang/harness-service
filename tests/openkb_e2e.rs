@@ -100,7 +100,7 @@ async fn real_openkb_isolated_promotion_loop() {
     let state = build_state(cfg(dir.path()), kb.clone() as Arc<dyn OpenKb>).unwrap();
 
     // 2 repeated failures -> rule
-    for (i, err) in ["exit 101", "exit 202"].iter().enumerate() {
+    for (i, err) in ["Command failed: exit 101", "Command failed: exit 202"].iter().enumerate() {
         let resp = engine::ingest_events(
             &state,
             vec![ev(&format!("err{i}"), "tool-error", None, None, Some("bash"), Some(err))],

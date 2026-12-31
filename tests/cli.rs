@@ -64,8 +64,8 @@ async fn cli_status_improve_and_review() {
     let http = reqwest::Client::new();
     let events = serde_json::json!({
         "events": [
-            {"event_id": "e1", "type": "tool-error", "tool": "bash", "target": "build", "error": "exit 1"},
-            {"event_id": "e2", "type": "tool-error", "tool": "bash", "target": "build", "error": "exit 2"}
+            {"event_id": "e1", "type": "tool-error", "tool": "bash", "target": "build", "error": "Command failed: exit 1"},
+            {"event_id": "e2", "type": "tool-error", "tool": "bash", "target": "build", "error": "Command failed: exit 2"}
         ]
     });
     let resp = http

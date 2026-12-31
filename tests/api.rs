@@ -138,8 +138,8 @@ async fn http_auth_events_status_and_improve() {
 
     let events = json!({
         "events": [
-            {"event_id": "e1", "type": "tool-error", "tool": "bash", "target": "build", "error": "exit 1"},
-            {"event_id": "e2", "type": "tool-error", "tool": "bash", "target": "build", "error": "exit 2"}
+            {"event_id": "e1", "type": "tool-error", "tool": "bash", "target": "build", "error": "Command failed: exit 1"},
+            {"event_id": "e2", "type": "tool-error", "tool": "bash", "target": "build", "error": "Command failed: exit 2"}
         ]
     });
     let resp = client

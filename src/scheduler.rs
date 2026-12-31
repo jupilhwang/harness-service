@@ -14,11 +14,12 @@ pub fn spawn_scheduler(state: Arc<AppState>) {
         return;
     }
     tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(Duration::from_secs(interval));
-        // skip the immediate tick
-        ticker.tick().await;
+        // Run shortly after startup, then keep the configured cadence. This
+        // avoids missing all periodic improvement when the service restarts
+        // more often than the full interval.
+        let first_delay = Duration::from_secs(interval.min(60).max(1));
+        tokio::time::sleep(first_delay).await;
         loop {
-            ticker.tick().await;
             if let Err(err) = engine::run_improve(&state, true).await {
                 tracing::warn!("[scheduler] improve failed: {err}");
             }
@@ -68,6 +69,10 @@ pub fn spawn_scheduler(state: Arc<AppState>) {
             if pruned_outputs > 0 {
                 tracing::info!("[scheduler] pruned {pruned_outputs} old output files");
             }
+            let _ = state
+                .db
+                .kv_set("scheduler:last_run", &crate::db::now_rfc3339());
+            tokio::time::sleep(Duration::from_secs(interval)).await;
         }
     });
 }

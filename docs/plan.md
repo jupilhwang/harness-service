@@ -266,3 +266,9 @@ Added after comparing PathGuided/modulator's rule, harness, and research surface
 - openkb `/vfs/sync` updates document DB/FTS5/vector/graph stores and reloads in-memory documents + BM25 index, so newly collected docs become searchable without daemon restart.
 - Event/session memory already flows through `engine` -> `OpenKb` (`memory_set`/promotions/recording) and scheduler `run_improve`; VFS collection only feeds document indexing.
 
+## Self-improvement quality gate (2027-01-02)
+
+- OpenCode plugin error capture now unwraps tool content blocks, requires explicit failure lines, skips read-only tools, and ignores source/skill dumps.
+- Harness `render_rule_components` sanitizes raw tool output (extracts text, picks a concise failure line, redacts absolute paths), rejects content/code/skill dumps, and always rebuilds the `AGENTS.md` auto-rules section on apply (including an empty placeholder when no high-confidence rules remain).
+- Scheduler now runs periodically within at most 60s after startup instead of waiting the full hour, and records `scheduler:last_run`.
+

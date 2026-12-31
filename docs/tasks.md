@@ -122,3 +122,11 @@
 - [x] openkb /vfs/sync endpoint + in-memory reload
 - [x] harness scheduler collector refresh + sync
 - [x] tests/docs/deploy
+
+## 2027-01-02 — Self-improvement false-positive fix
+
+- [x] OpenCode plugin error detection quality gate + tests
+- [x] Harness rule sanitization/generalization gate + AGENTS rewrite on apply
+- [x] Scheduler startup first-run delay and last_run metric
+- [x] Full test run / deployment
+
