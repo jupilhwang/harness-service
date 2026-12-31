@@ -273,7 +273,20 @@ fn copy_dir_into(
             copy_dir_into(vfs, &path, &child_target, excludes)?;
         } else if file_type.is_file() {
             let bytes = std::fs::read(&path)?;
-            match convert::convert_file_content(&child_target, &bytes) {
+            let converted = convert::convert_file_content(&child_target, &bytes);
+            let next_bytes: &[u8] = converted
+                .as_deref()
+                .map(str::as_bytes)
+                .unwrap_or(bytes.as_slice());
+            let dest = vfs.resolve(&child_target).ok();
+            if dest
+                .as_ref()
+                .and_then(|p| std::fs::read(p).ok())
+                .is_some_and(|existing| existing == next_bytes)
+            {
+                continue;
+            }
+            match converted {
                 Some(text) => vfs.write(&child_target, &text)?,
                 None => vfs.write_bytes(&child_target, &bytes)?,
             }
