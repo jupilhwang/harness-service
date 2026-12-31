@@ -764,7 +764,7 @@ pub async fn run_improve(state: &AppState, apply: bool) -> Result<ImproveReport,
         .map_err(|e| format!("db error: {e}"))?;
     for group in trace_counters
         .into_iter()
-        .filter(|c| c.successes >= min_skills)
+        .filter(|c| c.successes >= min_skills && !c.key.trim_start().starts_with('/'))
     {
         let signature = group.key.clone();
         let slug = artifact::skill_slug(&signature);
