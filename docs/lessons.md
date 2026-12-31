@@ -55,3 +55,8 @@
 - 실수: `/Users/jhwang/Works/test/crypto`처럼 대문자 경로로 작업 경로를 표기해 사용자가 실제 workspace가 `/Users/jhwang/works/test/crypto`임을 정정했다.
 - 규칙: 작업 전 `pwd -P`/`git rev-parse --show-toplevel`로 canonical 경로를 확인하고, macOS 대소문자 비구분 파일시스템이어도 소문자 `works` 경로를 명령·보고에 사용한다.
 
+## 2026-12-31 — 거래소 delisted 심볼 수집 실패 처리
+
+- 실수: OKX 기준 TON fetch가 `instrument ID 51001`로 실패했을 때 대체 거래소 데이터와 저장 검증을 바로 체계화하지 않았다. Binance 응답 timestamp 형식을 문자열로 가정해 첫 수집이 잘못 저장되기도 했다.
+- 규칙: 심볼 수집 실패 시 거래소 상품 목록으로 delisted 여부를 확인하고, Binance USD-M 등 대체 거래소 fallback을 사용하며 저장 전 bar 수·시간 범위·venue를 검증한다.
+
