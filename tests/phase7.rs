@@ -6,7 +6,7 @@ use harness_service::config::Config;
 use harness_service::db::Job;
 use harness_service::engine::{self, EventInput};
 use harness_service::normalize::normalize_task_signature;
-use harness_service::openkb::{MemoryOpenKb, NewBlock, OpenKb};
+use harness_service::openkb::{MemoryOpenKb, NewBlock, OpenKb, RelatedLink};
 use harness_service::state::{build_state, AppState};
 use serde_json::{json, Value};
 
@@ -132,6 +132,73 @@ fn draft_block(label: &str) -> NewBlock {
 }
 
 #[tokio::test]
+async fn recall_session_attribution_dedupes_delivery_and_records_session_outcome() {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, kb) = build(dir.path());
+    let label = "ErrorPattern_SessionAttribution";
+    kb.memory_set(&draft_block(label)).await.unwrap();
+
+    // session_start and before_task deliver the same block once.
+    let value = engine::recall_with_query_session(&state, "session_start", None, None, Some("s1"))
+        .await
+        .unwrap();
+    assert_eq!(engine::recall_labels(&value), vec![label.to_string()]);
+    engine::recall_with_query_session(&state, "before_task", None, None, Some("s1"))
+        .await
+        .unwrap();
+    let usage = |state: &AppState| -> Value {
+        serde_json::from_str(
+            &state
+                .db
+                .kv_get(&format!("promotion_usage:{label}"))
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap()
+    };
+    assert_eq!(usage(&state)["delivered"], 1);
+
+    let resp = engine::ingest_events(
+        &state,
+        vec![
+            session_start("s1", "Fix attribution"),
+            tool_call("s1", "bash"),
+            session_end("s1"),
+        ],
+    )
+    .await;
+    assert!(resp.errors.is_empty(), "{:?}", resp.errors);
+    let after = usage(&state);
+    assert_eq!(after["delivered"], 1);
+    assert_eq!(after["successes"], 1);
+    assert_eq!(after["failures"], 0);
+    let cleared: Value = serde_json::from_str(
+        &state
+            .db
+            .kv_get("recall_delivery:session:s1")
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(cleared["labels"], json!([]));
+
+    // A failed session records a failure; missing session-start still consumes.
+    engine::recall_with_query_session(&state, "before_task", None, None, Some("s2"))
+        .await
+        .unwrap();
+    let failed_end = EventInput {
+        success: Some(false),
+        ..session_end("s2")
+    };
+    let resp = engine::ingest_events(&state, vec![failed_end]).await;
+    assert!(resp.errors.is_empty(), "{:?}", resp.errors);
+    let after = usage(&state);
+    assert_eq!(after["delivered"], 2);
+    assert_eq!(after["successes"], 1);
+    assert_eq!(after["failures"], 1);
+}
+
+#[tokio::test]
 async fn graph_evidence_links_and_context_packet_flow_through_recall() {
     let dir = tempfile::tempdir().unwrap();
     let (state, kb) = build(dir.path());
@@ -145,17 +212,25 @@ async fn graph_evidence_links_and_context_packet_flow_through_recall() {
     )
     .await;
     assert!(resp.errors.is_empty(), "{:?}", resp.errors);
-    let fp = state.db.counters("error_fingerprint").unwrap()[0].key.clone();
-    assert_eq!(state.db.evidence_labels("error_fingerprint", &fp, 10).unwrap().len(), 2);
+    let fp = state.db.counters("error_fingerprint").unwrap()[0]
+        .key
+        .clone();
+    assert_eq!(
+        state
+            .db
+            .evidence_labels("error_fingerprint", &fp, 10)
+            .unwrap()
+            .len(),
+        2
+    );
 
     let report = engine::run_improve(&state, true).await.unwrap();
     let rule_label = report.rules[0].label.clone();
     let rule_block = kb.get_sync(&rule_label).unwrap();
     let rule_links = rule_block["related_to"].as_array().unwrap();
     assert_eq!(rule_links.len(), 2);
-    assert!(rule_links
-        .iter()
-        .all(|l| l["relation"] == "evidenced_by" && l["label"].as_str().unwrap().starts_with("ErrorEvent_")));
+    assert!(rule_links.iter().all(|l| l["relation"] == "evidenced_by"
+        && l["label"].as_str().unwrap().starts_with("ErrorEvent_")));
 
     for i in 1..=3 {
         let session = format!("s{i}");
@@ -171,15 +246,21 @@ async fn graph_evidence_links_and_context_packet_flow_through_recall() {
         assert!(resp.errors.is_empty(), "{:?}", resp.errors);
     }
     let signature = normalize_task_signature("Fix the Login Bug");
-    assert_eq!(state.db.evidence_labels("task_trace", &signature, 10).unwrap().len(), 3);
+    assert_eq!(
+        state
+            .db
+            .evidence_labels("task_trace", &signature, 10)
+            .unwrap()
+            .len(),
+        3
+    );
     let report = engine::run_improve(&state, true).await.unwrap();
     let skill_label = report.skills[0].label.clone();
     let skill_block = kb.get_sync(&skill_label).unwrap();
     let skill_links = skill_block["related_to"].as_array().unwrap();
     assert_eq!(skill_links.len(), 3);
-    assert!(skill_links
-        .iter()
-        .all(|l| l["relation"] == "derived_from" && l["label"].as_str().unwrap().starts_with("ReasoningTrace_")));
+    assert!(skill_links.iter().all(|l| l["relation"] == "derived_from"
+        && l["label"].as_str().unwrap().starts_with("ReasoningTrace_")));
 
     let recall = engine::recall(&state, "before_task", None).await.unwrap();
     assert_eq!(recall["trigger"], "before_task");
@@ -190,26 +271,75 @@ async fn graph_evidence_links_and_context_packet_flow_through_recall() {
         .unwrap()
         .is_empty());
     assert!(recall["context"]["recent_events"].is_array());
-    assert!(recall["context"]["failure_fingerprints"]
-        .as_array()
-        .unwrap()
-        .len()
-        <= 5);
+    assert!(
+        recall["context"]["failure_fingerprints"]
+            .as_array()
+            .unwrap()
+            .len()
+            <= 5
+    );
     let links = recall["links"].as_array().unwrap();
+    assert!(links.iter().any(
+        |l| l["from"] == rule_label && l["label"].as_str().unwrap().starts_with("ErrorEvent_")
+    ));
     assert!(links
         .iter()
-        .any(|l| l["from"] == rule_label && l["label"].as_str().unwrap().starts_with("ErrorEvent_")));
-    assert!(links
-        .iter()
-        .any(|l| l["from"] == skill_label && l["label"].as_str().unwrap().starts_with("ReasoningTrace_")));
+        .any(|l| l["from"] == skill_label
+            && l["label"].as_str().unwrap().starts_with("ReasoningTrace_")));
     assert_eq!(recall["entities"]["promotions"]["rule"], 1);
     assert_eq!(recall["entities"]["promotions"]["skill"], 1);
-    assert!(recall["entities"]["evidence"]["task_trace"].as_u64().unwrap() >= 3);
+    assert!(
+        recall["entities"]["evidence"]["task_trace"]
+            .as_u64()
+            .unwrap()
+            >= 3
+    );
     assert_eq!(recall["packet"]["truth"]["trigger"], "before_task");
     assert!(recall["packet"]["truth"]["entity_count"].as_u64().unwrap() >= 2);
     assert_eq!(recall["packet"]["truth"]["links"], links.len());
+    assert!(links.iter().all(|l| l["relation"].is_string()));
     assert!(recall["packet"]["matters_now"]["failures"].is_array());
     assert!(recall["packet"]["next"].is_array());
+}
+
+#[tokio::test]
+async fn recall_graph_is_project_scoped_and_carries_relation() {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, kb) = build(dir.path());
+    let mut start = draft_block("start");
+    start.project = Some("projA".into());
+    start.related_to = vec![
+        RelatedLink {
+            label: "other".into(),
+            relation: "evidenced_by".into(),
+        },
+        RelatedLink {
+            label: "shared".into(),
+            relation: "derived_from".into(),
+        },
+    ];
+    let mut other = draft_block("other");
+    other.project = Some("projB".into());
+    let shared = draft_block("shared");
+    kb.memory_set(&start).await.unwrap();
+    kb.memory_set(&other).await.unwrap();
+    kb.memory_set(&shared).await.unwrap();
+
+    let recall = engine::recall(&state, "before_task", Some("projA"))
+        .await
+        .unwrap();
+    let labels: Vec<&str> = recall["blocks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|b| b["label"].as_str())
+        .collect();
+    assert_eq!(labels, vec!["shared", "start"]);
+    let links = recall["links"].as_array().unwrap();
+    assert_eq!(links.len(), 1);
+    assert_eq!(links[0]["from"], "start");
+    assert_eq!(links[0]["label"], "shared");
+    assert_eq!(links[0]["relation"], "derived_from");
 }
 
 #[tokio::test]
@@ -247,6 +377,39 @@ async fn recall_context_bounds_failure_fingerprints() {
 }
 
 #[tokio::test]
+async fn refuted_rules_are_excluded_from_rules_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _kb) = build(dir.path());
+    engine::ingest_events(
+        &state,
+        vec![
+            tool_error("v1", "failed exit 101"),
+            tool_error("v2", "failed exit 202"),
+        ],
+    )
+    .await;
+    let report = engine::run_improve(&state, true).await.unwrap();
+    let rule = &report.rules[0];
+    let path = state.config.rules_file();
+    let initial = std::fs::read_to_string(&path).unwrap_or_default();
+    assert!(initial.contains(&rule.label), "initial={initial}");
+    state
+        .db
+        .upsert_promotion(
+            &rule.label,
+            "rule",
+            &rule.fingerprint,
+            Some("2000-01-01"),
+            Some("refuted"),
+            Some("hash"),
+        )
+        .unwrap();
+    engine::refresh_rules_file(&state).unwrap();
+    let after = std::fs::read_to_string(&path).unwrap_or_default();
+    assert!(!after.contains(&rule.label), "after={after}");
+}
+
+#[tokio::test]
 async fn auto_verify_due_confirms_or_refutes_and_archives_refuted_blocks() {
     let dir = tempfile::tempdir().unwrap();
     let (state, kb) = build(dir.path());
@@ -254,12 +417,25 @@ async fn auto_verify_due_confirms_or_refutes_and_archives_refuted_blocks() {
     // Refuted rule: failures exceeded the promotion baseline.
     let fp = "due_rule_fp";
     let rule_label = format!("ErrorPattern_Auto_{fp}");
-    state.db.bump_error_counter(fp, "bash", "build", "boom").unwrap();
-    state.db.bump_error_counter(fp, "bash", "build", "boom").unwrap();
+    state
+        .db
+        .bump_error_counter(fp, "bash", "build", "boom")
+        .unwrap();
+    state
+        .db
+        .bump_error_counter(fp, "bash", "build", "boom")
+        .unwrap();
     kb.memory_set(&draft_block(&rule_label)).await.unwrap();
     state
         .db
-        .upsert_promotion(&rule_label, "rule", fp, Some("2000-01-01"), Some("pending"), Some("hash"))
+        .upsert_promotion(
+            &rule_label,
+            "rule",
+            fp,
+            Some("2000-01-01"),
+            Some("pending"),
+            Some("hash"),
+        )
         .unwrap();
     state.db.upsert_baseline(&rule_label, 1, 0).unwrap();
     let rule_review = state
@@ -270,10 +446,20 @@ async fn auto_verify_due_confirms_or_refutes_and_archives_refuted_blocks() {
     // Confirmed rule: failure count did not exceed the baseline.
     let ok_fp = "ok_rule_fp";
     let ok_label = format!("ErrorPattern_Auto_{ok_fp}");
-    state.db.bump_error_counter(ok_fp, "bash", "build", "ok err").unwrap();
     state
         .db
-        .upsert_promotion(&ok_label, "rule", ok_fp, Some("2000-01-01"), Some("pending"), Some("hash"))
+        .bump_error_counter(ok_fp, "bash", "build", "ok err")
+        .unwrap();
+    state
+        .db
+        .upsert_promotion(
+            &ok_label,
+            "rule",
+            ok_fp,
+            Some("2000-01-01"),
+            Some("pending"),
+            Some("hash"),
+        )
         .unwrap();
     state.db.upsert_baseline(&ok_label, 1, 0).unwrap();
     let ok_review = state
@@ -284,12 +470,22 @@ async fn auto_verify_due_confirms_or_refutes_and_archives_refuted_blocks() {
     // Confirmed skill: successful traces increased past the baseline.
     let sig = normalize_task_signature("Fix the Skill Bug");
     for _ in 0..4 {
-        state.db.bump_trace_counter(&sig, true, "bash", "strategy").unwrap();
+        state
+            .db
+            .bump_trace_counter(&sig, true, "bash", "strategy")
+            .unwrap();
     }
     let skill_label = format!("SkillDraft_{}", harness_service::artifact::skill_slug(&sig));
     state
         .db
-        .upsert_promotion(&skill_label, "skill", &sig, Some("2000-01-01"), Some("pending"), Some("hash"))
+        .upsert_promotion(
+            &skill_label,
+            "skill",
+            &sig,
+            Some("2000-01-01"),
+            Some("pending"),
+            Some("hash"),
+        )
         .unwrap();
     state.db.upsert_baseline(&skill_label, 0, 3).unwrap();
     let skill_review = state
@@ -297,16 +493,44 @@ async fn auto_verify_due_confirms_or_refutes_and_archives_refuted_blocks() {
         .create_review("skill", &skill_label, "Verify skill", "pred", "2000-01-01")
         .unwrap();
 
+    // Usage observation is required for confirmation: both rules were
+    // delivered, and the skill was delivered with an observed success.
+    engine::record_recall_delivery(&state.db, "verify-refuted", &[rule_label.clone()]);
+    engine::record_recall_delivery(&state.db, "verify-ok", &[ok_label.clone()]);
+    engine::record_recall_delivery(&state.db, "verify-skill", &[skill_label.clone()]);
+    state
+        .db
+        .kv_set(
+            &format!("promotion_usage:{skill_label}"),
+            &json!({"delivered": 1, "successes": 1, "failures": 0}).to_string(),
+        )
+        .unwrap();
+
     let report = engine::auto_verify_due(&state).await;
     assert!(report.errors.is_empty(), "{:?}", report.errors);
     assert_eq!(report.checked, 3);
     assert_eq!(report.refuted, vec![rule_label.clone()]);
     assert_eq!(report.confirmed.len(), 2);
-    assert_eq!(state.db.get_review(rule_review).unwrap().unwrap().outcome, "refuted");
-    assert_eq!(state.db.get_review(ok_review).unwrap().unwrap().outcome, "confirmed");
-    assert_eq!(state.db.get_review(skill_review).unwrap().unwrap().outcome, "confirmed");
     assert_eq!(
-        state.db.get_promotion(&rule_label).unwrap().unwrap().outcome.as_deref(),
+        state.db.get_review(rule_review).unwrap().unwrap().outcome,
+        "refuted"
+    );
+    assert_eq!(
+        state.db.get_review(ok_review).unwrap().unwrap().outcome,
+        "confirmed"
+    );
+    assert_eq!(
+        state.db.get_review(skill_review).unwrap().unwrap().outcome,
+        "confirmed"
+    );
+    assert_eq!(
+        state
+            .db
+            .get_promotion(&rule_label)
+            .unwrap()
+            .unwrap()
+            .outcome
+            .as_deref(),
         Some("refuted")
     );
     assert_eq!(kb.get_sync(&rule_label).unwrap()["outcome"], "refuted");
@@ -340,11 +564,25 @@ async fn record_execution_writes_trace_and_failure_feedback() {
     let sig = normalize_task_signature("Ship the release");
     let trace_counter = state.db.counter("task_trace", &sig).unwrap().unwrap();
     assert_eq!(trace_counter.failures, 1);
-    assert_eq!(state.db.evidence_labels("task_trace", &sig, 10).unwrap().len(), 1);
+    assert_eq!(
+        state
+            .db
+            .evidence_labels("task_trace", &sig, 10)
+            .unwrap()
+            .len(),
+        1
+    );
     let errors = state.db.counters("error_fingerprint").unwrap();
     assert_eq!(errors.len(), 1);
     let fp = errors[0].key.clone();
-    assert_eq!(state.db.evidence_labels("error_fingerprint", &fp, 10).unwrap().len(), 1);
+    assert_eq!(
+        state
+            .db
+            .evidence_labels("error_fingerprint", &fp, 10)
+            .unwrap()
+            .len(),
+        1
+    );
     assert!(kb.get_sync("ReasoningTrace_job_job_fail_1").is_some());
     assert!(kb
         .labels()
@@ -361,7 +599,15 @@ async fn record_execution_writes_trace_and_failure_feedback() {
     };
     engine::record_execution(&state.db, state.openkb.as_ref(), &succeeded).await;
     let ok_sig = normalize_task_signature("Document the module");
-    assert_eq!(state.db.counter("task_trace", &ok_sig).unwrap().unwrap().successes, 1);
+    assert_eq!(
+        state
+            .db
+            .counter("task_trace", &ok_sig)
+            .unwrap()
+            .unwrap()
+            .successes,
+        1
+    );
     assert_eq!(state.db.counters("error_fingerprint").unwrap().len(), 1);
 }
 
@@ -371,7 +617,10 @@ async fn repeated_failures_against_verified_rule_create_contradiction_review() {
     let (state, _kb) = build(dir.path());
     engine::ingest_events(
         &state,
-        vec![tool_error("c1", "failed exit 101"), tool_error("c2", "failed exit 202")],
+        vec![
+            tool_error("c1", "failed exit 101"),
+            tool_error("c2", "failed exit 202"),
+        ],
     )
     .await;
     let report = engine::run_improve(&state, true).await.unwrap();
@@ -416,7 +665,9 @@ impl OpenKb for SectionKb {
         _depth: u32,
         _relation: Option<&str>,
     ) -> Result<Vec<Value>, String> {
-        Ok(vec![json!({"label": format!("{label}-neighbor"), "depth": 1})])
+        Ok(vec![
+            json!({"label": format!("{label}-neighbor"), "depth": 1}),
+        ])
     }
     async fn recall(&self, _trigger: &str, _project: Option<&str>) -> Result<Value, String> {
         Ok(self.response.clone())
@@ -530,24 +781,30 @@ async fn recall_cap_enforces_total_payload_budget() {
     assert_eq!(tr["truncated"], true);
     assert!(!served.is_empty() && served.len() < 5);
     assert_eq!(tr["served_blocks"].as_u64().unwrap() as usize, served.len());
-    assert_eq!(tr["omitted_blocks"].as_u64().unwrap() as usize, 5 - served.len());
+    assert_eq!(
+        tr["omitted_blocks"].as_u64().unwrap() as usize,
+        5 - served.len()
+    );
     assert!(tr["payload_chars"].as_u64().unwrap() <= 300);
     for block in served {
         assert_eq!(block["truncated"], true);
         assert_eq!(block["original_chars"], 150);
         assert!(block["content"].as_str().unwrap().chars().count() <= 100);
     }
-    assert_eq!(recall["links"].as_array().unwrap().len(), served.len());
+    assert!(recall["links"].as_array().unwrap().len() <= served.len());
     assert_eq!(
-        recall["packet"]["truth"]["recall_served_blocks"].as_u64().unwrap() as usize,
+        recall["packet"]["truth"]["recall_served_blocks"]
+            .as_u64()
+            .unwrap() as usize,
         served.len()
     );
     assert_eq!(
-        recall["packet"]["truth"]["recall_omitted_blocks"].as_u64().unwrap() as usize,
+        recall["packet"]["truth"]["recall_omitted_blocks"]
+            .as_u64()
+            .unwrap() as usize,
         5 - served.len()
     );
 }
-
 
 struct FlakyKb {
     inner: MemoryOpenKb,
@@ -618,23 +875,68 @@ async fn record_execution_counts_feedback_once_during_openkb_outage() {
 
     engine::record_execution(&state.db, kb.as_ref(), &job).await;
     let sig = normalize_task_signature(&job.prompt);
-    assert_eq!(state.db.counter("task_trace", &sig).unwrap().unwrap().failures, 1);
+    assert_eq!(
+        state
+            .db
+            .counter("task_trace", &sig)
+            .unwrap()
+            .unwrap()
+            .failures,
+        1
+    );
     let errors = state.db.counters("error_fingerprint").unwrap();
     assert_eq!(errors.len(), 1);
     assert_eq!(errors[0].failures, 1);
-    assert!(state.db.evidence_labels("task_trace", &sig, 10).unwrap().is_empty());
+    assert!(state
+        .db
+        .evidence_labels("task_trace", &sig, 10)
+        .unwrap()
+        .is_empty());
 
     kb.fail.store(false, Ordering::SeqCst);
     engine::record_execution(&state.db, kb.as_ref(), &job).await;
-    assert_eq!(state.db.counter("task_trace", &sig).unwrap().unwrap().failures, 1);
-    assert_eq!(state.db.counters("error_fingerprint").unwrap()[0].failures, 1);
-    assert!(state.db.evidence_labels("task_trace", &sig, 10).unwrap().is_empty());
+    assert_eq!(
+        state
+            .db
+            .counter("task_trace", &sig)
+            .unwrap()
+            .unwrap()
+            .failures,
+        1
+    );
+    assert_eq!(
+        state.db.counters("error_fingerprint").unwrap()[0].failures,
+        1
+    );
+    assert!(state
+        .db
+        .evidence_labels("task_trace", &sig, 10)
+        .unwrap()
+        .is_empty());
 
     let recovered_job = terminal_job("job-outage-2");
     engine::record_execution(&state.db, kb.as_ref(), &recovered_job).await;
-    assert_eq!(state.db.counter("task_trace", &sig).unwrap().unwrap().failures, 2);
-    assert_eq!(state.db.counters("error_fingerprint").unwrap()[0].failures, 2);
-    assert_eq!(state.db.evidence_labels("task_trace", &sig, 10).unwrap().len(), 1);
+    assert_eq!(
+        state
+            .db
+            .counter("task_trace", &sig)
+            .unwrap()
+            .unwrap()
+            .failures,
+        2
+    );
+    assert_eq!(
+        state.db.counters("error_fingerprint").unwrap()[0].failures,
+        2
+    );
+    assert_eq!(
+        state
+            .db
+            .evidence_labels("task_trace", &sig, 10)
+            .unwrap()
+            .len(),
+        1
+    );
     assert_eq!(
         state
             .db
@@ -651,7 +953,10 @@ async fn passed_rule_keeps_promotion_and_baseline_while_contradiction_is_reviewe
     let (state, kb) = build(dir.path());
     engine::ingest_events(
         &state,
-        vec![tool_error("v1", "failed exit 101"), tool_error("v2", "failed exit 202")],
+        vec![
+            tool_error("v1", "failed exit 101"),
+            tool_error("v2", "failed exit 202"),
+        ],
     )
     .await;
     let report = engine::run_improve(&state, true).await.unwrap();
@@ -674,7 +979,13 @@ async fn passed_rule_keeps_promotion_and_baseline_while_contradiction_is_reviewe
 
     assert_eq!(state.db.get_baseline(&label).unwrap(), Some((2, 0)));
     assert_eq!(
-        state.db.get_promotion(&label).unwrap().unwrap().outcome.as_deref(),
+        state
+            .db
+            .get_promotion(&label)
+            .unwrap()
+            .unwrap()
+            .outcome
+            .as_deref(),
         Some("passed")
     );
     let block = kb.get_sync(&label).unwrap();
@@ -684,11 +995,17 @@ async fn passed_rule_keeps_promotion_and_baseline_while_contradiction_is_reviewe
     let reviews = state.db.list_reviews("all").unwrap();
     let pending_rule_reviews = reviews
         .iter()
-        .filter(|r| r.kind == "rule" && r.outcome == "pending" && r.label.as_deref() == Some(label.as_str()))
+        .filter(|r| {
+            r.kind == "rule" && r.outcome == "pending" && r.label.as_deref() == Some(label.as_str())
+        })
         .count();
     let pending_contradictions: Vec<_> = reviews
         .iter()
-        .filter(|r| r.kind == "contradiction" && r.outcome == "pending" && r.label.as_deref() == Some(label.as_str()))
+        .filter(|r| {
+            r.kind == "contradiction"
+                && r.outcome == "pending"
+                && r.label.as_deref() == Some(label.as_str())
+        })
         .collect();
     assert_eq!(pending_rule_reviews, 0);
     assert_eq!(pending_contradictions.len(), 1);
@@ -697,7 +1014,13 @@ async fn passed_rule_keeps_promotion_and_baseline_while_contradiction_is_reviewe
         .await
         .unwrap();
     assert_eq!(
-        state.db.get_promotion(&label).unwrap().unwrap().outcome.as_deref(),
+        state
+            .db
+            .get_promotion(&label)
+            .unwrap()
+            .unwrap()
+            .outcome
+            .as_deref(),
         Some("passed")
     );
     assert_eq!(kb.get_sync(&label).unwrap()["outcome"], "passed");
@@ -705,7 +1028,9 @@ async fn passed_rule_keeps_promotion_and_baseline_while_contradiction_is_reviewe
 
     engine::run_improve(&state, true).await.unwrap();
     let reviews = state.db.list_reviews("pending").unwrap();
-    assert!(!reviews.iter().any(|r| r.kind == "contradiction" && r.label.as_deref() == Some(label.as_str())));
+    assert!(!reviews
+        .iter()
+        .any(|r| r.kind == "contradiction" && r.label.as_deref() == Some(label.as_str())));
 }
 
 #[tokio::test]
@@ -718,7 +1043,14 @@ async fn auto_verify_skips_mismatched_and_missing_counters_and_resolves_legacy_s
     kb.memory_set(&draft_block(&rule_label)).await.unwrap();
     state
         .db
-        .upsert_promotion(&rule_label, "rule", missing_fp, Some("2000-01-01"), Some("pending"), Some("h"))
+        .upsert_promotion(
+            &rule_label,
+            "rule",
+            missing_fp,
+            Some("2000-01-01"),
+            Some("pending"),
+            Some("h"),
+        )
         .unwrap();
     state.db.upsert_baseline(&rule_label, 1, 0).unwrap();
     let missing_review = state
@@ -727,18 +1059,34 @@ async fn auto_verify_skips_mismatched_and_missing_counters_and_resolves_legacy_s
         .unwrap();
     let contradiction_review = state
         .db
-        .create_review("contradiction", &rule_label, "Contradiction", "p", "2000-01-01")
+        .create_review(
+            "contradiction",
+            &rule_label,
+            "Contradiction",
+            "p",
+            "2000-01-01",
+        )
         .unwrap();
 
     let sig = normalize_task_signature("Legacy Skill Promotion");
     for _ in 0..4 {
-        state.db.bump_trace_counter(&sig, true, "bash", "strategy").unwrap();
+        state
+            .db
+            .bump_trace_counter(&sig, true, "bash", "strategy")
+            .unwrap();
     }
     let slug = harness_service::artifact::skill_slug(&sig);
     let skill_label = format!("SkillDraft_{slug}");
     state
         .db
-        .upsert_promotion(&skill_label, "skill", &slug, Some("2000-01-01"), Some("pending"), Some("h"))
+        .upsert_promotion(
+            &skill_label,
+            "skill",
+            &slug,
+            Some("2000-01-01"),
+            Some("pending"),
+            Some("h"),
+        )
         .unwrap();
     state.db.upsert_baseline(&skill_label, 0, 3).unwrap();
     let skill_review = state
@@ -746,16 +1094,46 @@ async fn auto_verify_skips_mismatched_and_missing_counters_and_resolves_legacy_s
         .create_review("skill", &skill_label, "Legacy skill", "p", "2000-01-01")
         .unwrap();
 
+    engine::record_recall_delivery(&state.db, "verify-legacy-skill", &[skill_label.clone()]);
+    state
+        .db
+        .kv_set(
+            &format!("promotion_usage:{skill_label}"),
+            &json!({"delivered": 1, "successes": 1, "failures": 0}).to_string(),
+        )
+        .unwrap();
     let report = engine::auto_verify_due(&state).await;
     assert!(report.errors.is_empty(), "{:?}", report.errors);
     assert_eq!(report.checked, 1);
     assert_eq!(report.confirmed, vec![skill_label.clone()]);
     assert_eq!(report.refuted.len(), 0);
     assert_eq!(report.skipped, 2);
-    assert_eq!(state.db.get_review(missing_review).unwrap().unwrap().outcome, "pending");
-    assert_eq!(state.db.get_review(contradiction_review).unwrap().unwrap().outcome, "pending");
-    assert_eq!(state.db.get_review(skill_review).unwrap().unwrap().outcome, "confirmed");
-    assert_eq!(state.db.get_promotion(&skill_label).unwrap().unwrap().key, sig);
+    assert_eq!(
+        state
+            .db
+            .get_review(missing_review)
+            .unwrap()
+            .unwrap()
+            .outcome,
+        "pending"
+    );
+    assert_eq!(
+        state
+            .db
+            .get_review(contradiction_review)
+            .unwrap()
+            .unwrap()
+            .outcome,
+        "pending"
+    );
+    assert_eq!(
+        state.db.get_review(skill_review).unwrap().unwrap().outcome,
+        "confirmed"
+    );
+    assert_eq!(
+        state.db.get_promotion(&skill_label).unwrap().unwrap().key,
+        sig
+    );
     assert_eq!(kb.get_sync(&rule_label).unwrap()["outcome"], "pending");
     assert_ne!(kb.get_sync(&rule_label).unwrap()["archived"], true);
 }

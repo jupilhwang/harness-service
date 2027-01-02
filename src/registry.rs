@@ -13,10 +13,22 @@ pub struct SkillIssue {
     pub reason: String,
 }
 
-pub fn list_skills(config: &Config) -> Result<Vec<crate::skills::Skill>, String> {
-    SkillStore::new(config.skills_dir())
+pub fn list_skills(db: &Db, config: &Config) -> Result<Vec<crate::skills::Skill>, String> {
+    let revoked = revoked_skills(db, config);
+    let issues = validate_skills(db, config);
+    let invalid: BTreeSet<String> = issues.into_iter().map(|issue| issue.skill).collect();
+    let skills = SkillStore::new(config.skills_dir())
         .list()
-        .map_err(|err| err.to_string())
+        .map_err(|err| err.to_string())?;
+    Ok(skills
+        .into_iter()
+        .filter(|skill| {
+            !invalid.contains(&skill.name)
+                && !revoked
+                    .iter()
+                    .any(|name| name.eq_ignore_ascii_case(&skill.name))
+        })
+        .collect())
 }
 
 pub fn revoked_skills(db: &Db, config: &Config) -> Vec<String> {
@@ -112,6 +124,17 @@ pub fn validate_skills(db: &Db, config: &Config) -> Vec<SkillIssue> {
                         skill: name,
                         reason: "description must not be empty".to_string(),
                     });
+                } else if skill.tags.iter().any(|tag| tag == "auto-generated") {
+                    let missing: Vec<&str> = ["## Preconditions", "## Fallback / Escalation"]
+                        .into_iter()
+                        .filter(|heading| !skill.content.contains(heading))
+                        .collect();
+                    if !missing.is_empty() {
+                        issues.push(SkillIssue {
+                            skill: name,
+                            reason: format!("generated skill is missing {}", missing.join(", ")),
+                        });
+                    }
                 }
             }
             Err(err) => issues.push(SkillIssue {
@@ -185,5 +208,24 @@ mod tests {
         assert_eq!(moved, vec!["valid-skill".to_string()]);
         assert!(!skill_dir.exists());
         assert!(cfg.skills_dir().join(".quarantine").exists());
+    }
+
+    #[test]
+    fn list_skills_filters_revoked_and_generated_without_required_sections() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let cfg = test_config(dir.path());
+        for (name, tags) in [("good-skill", ""), ("auto-bad", "tags: [auto-generated]\n")] {
+            let skill_dir = cfg.skills_dir().join(name);
+            fs::create_dir_all(&skill_dir).unwrap();
+            fs::write(
+                skill_dir.join("SKILL.md"),
+                format!("---\nname: {name}\ndescription: test\n{tags}---\nbody\n"),
+            )
+            .unwrap();
+        }
+        let db = Db::open_in_memory().unwrap();
+        assert_eq!(list_skills(&db, &cfg).unwrap().len(), 1);
+        revoke_skill(&db, &cfg, "good-skill").unwrap();
+        assert!(list_skills(&db, &cfg).unwrap().is_empty());
     }
 }

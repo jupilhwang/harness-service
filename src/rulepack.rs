@@ -298,7 +298,30 @@ pub fn trusted_packs(db: &Db) -> Vec<RulePack> {
     let mut packs: Vec<RulePack> = list_store(db)
         .unwrap_or_default()
         .into_iter()
-        .filter(|stored| stored.trusted)
+        .filter(|stored| {
+            if !stored.trusted {
+                return false;
+            }
+            let computed = canonical_digest(&stored.pack);
+            let digest_ok = stored.pack.digest.as_deref() == Some(computed.as_str());
+            if !digest_ok {
+                tracing::warn!(
+                    "[rules] ignoring tampered rule pack {} (digest mismatch)",
+                    stored.pack.pack_id
+                );
+                return false;
+            }
+            let errors = validate_pack(&stored.pack);
+            if !errors.is_empty() {
+                tracing::warn!(
+                    "[rules] ignoring invalid stored rule pack {}: {}",
+                    stored.pack.pack_id,
+                    errors.join("; ")
+                );
+                return false;
+            }
+            true
+        })
         .map(|stored| stored.pack)
         .collect();
     packs.sort_by(|a, b| {
@@ -499,5 +522,24 @@ mod tests {
         assert_eq!(eval.matches.len(), 1);
         assert_eq!(eval.matches[0].template, "high");
         assert_eq!(eval.matches[0].layer, "project");
+    }
+
+    #[test]
+    fn trusted_packs_rejects_tampered_stored_digest() {
+        let db = Db::open_in_memory().unwrap();
+        let pack = pack(
+            "project",
+            "tamper",
+            json!([{"id": "r1", "when": {"event": "start"}, "do": {"tell": "x"}}]),
+        );
+        trust_pack(&db, &pack).unwrap();
+        assert_eq!(trusted_packs(&db).len(), 1);
+        let key = "rulepack:project:tamper";
+        let mut stored: StoredPack =
+            serde_json::from_str(&db.kv_get(key).unwrap().unwrap()).unwrap();
+        stored.pack.owner = "tampered".to_string();
+        db.kv_set(key, &serde_json::to_string(&stored).unwrap())
+            .unwrap();
+        assert!(trusted_packs(&db).is_empty());
     }
 }

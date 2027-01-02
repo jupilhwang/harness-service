@@ -9,10 +9,10 @@ use crate::state::AppState;
 /// Periodic maintenance: promote pending learnings, notify due reviews,
 /// consolidate openkb memory and sync Claude skill symlinks.
 pub fn spawn_scheduler(state: Arc<AppState>) {
-    let interval = state.config.scheduler_interval_secs;
-    if interval == 0 {
-        return;
-    }
+    let configured = state.config.scheduler_interval_secs;
+    // interval=0 disables the fast improvement cadence but keeps maintenance
+    // (review/verify/retention/quarantine) alive on a conservative default.
+    let interval = if configured == 0 { 300 } else { configured };
     tokio::spawn(async move {
         // Run shortly after startup, then keep the configured cadence. This
         // avoids missing all periodic improvement when the service restarts
@@ -20,8 +20,26 @@ pub fn spawn_scheduler(state: Arc<AppState>) {
         let first_delay = Duration::from_secs(interval.min(60).max(1));
         tokio::time::sleep(first_delay).await;
         loop {
-            if let Err(err) = engine::run_improve(&state, true).await {
-                tracing::warn!("[scheduler] improve failed: {err}");
+            if state.config.auto_improve {
+                if let Err(err) = engine::run_improve(&state, true).await {
+                    tracing::warn!("[scheduler] improve failed: {err}");
+                }
+                match crate::mining::run(
+                    &state,
+                    true,
+                    state.config.features.failure_min_occurrences.max(1),
+                    20,
+                ) {
+                    Ok(report) if !report.drafts.is_empty() || report.skipped > 0 => {
+                        tracing::info!(
+                            "[scheduler] mining drafts={:?} skipped={}",
+                            report.drafts,
+                            report.skipped
+                        );
+                    }
+                    Ok(_) => {}
+                    Err(err) => tracing::warn!("[scheduler] mining failed: {err}"),
+                }
             }
             engine::notify_due_reviews(&state).await;
             let verified = engine::auto_verify_due(&state).await;
@@ -36,6 +54,11 @@ pub fn spawn_scheduler(state: Arc<AppState>) {
                 );
             }
             consolidate(&state).await;
+            if let Ok(q) = crate::registry::quarantine_invalid(&state.db, &state.config) {
+                if !q.is_empty() {
+                    tracing::info!("[scheduler] quarantined skills: {:?}", q);
+                }
+            }
             sync_claude_skills(&state).await;
             crate::vault::maybe_refresh_upnote(&state).await;
             crate::vault::maybe_run_vault_lint(&state).await;
@@ -55,11 +78,6 @@ pub fn spawn_scheduler(state: Arc<AppState>) {
             if let Ok(n) = state.db.purge_old_logs(&cutoff) {
                 if n > 0 {
                     tracing::info!("[scheduler] pruned {n} old log rows");
-                }
-            }
-            if let Ok(q) = crate::registry::quarantine_invalid(&state.db, &state.config) {
-                if !q.is_empty() {
-                    tracing::info!("[scheduler] quarantined skills: {:?}", q);
                 }
             }
             let pruned_outputs = crate::offload::purge_old_outputs(

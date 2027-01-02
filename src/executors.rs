@@ -50,9 +50,12 @@ fn truncate_out(s: &str) -> String {
     s.chars().take(100_000).collect()
 }
 
-pub fn validate_workspace(config: &Config, workspace: Option<&str>) -> Result<Option<PathBuf>, String> {
+pub fn validate_workspace(
+    config: &Config,
+    workspace: Option<&str>,
+) -> Result<Option<PathBuf>, String> {
     let Some(raw) = workspace.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Ok(None);
+        return Err("workspace is required".to_string());
     };
     let path = PathBuf::from(raw);
     let canonical = path
@@ -310,8 +313,14 @@ mod clean_text_tests {
     fn strips_dcp_reminder_and_message_id_suffix() {
         let raw = "1 수신 확인했습니다.\n\n<dcp-system-reminder>\nEvaluate...\n</dcp-system-reminder>\n\n@39@";
         assert_eq!(clean_agent_text(raw), "1 수신 확인했습니다.");
-        assert_eq!(clean_agent_text("중간 <dcp-system-reminder>x</dcp-system-reminder> 끝"), "중간  끝");
-        assert_eq!(clean_agent_text("답변\n\n<dcp-system-reminder>unclosed"), "답변");
+        assert_eq!(
+            clean_agent_text("중간 <dcp-system-reminder>x</dcp-system-reminder> 끝"),
+            "중간  끝"
+        );
+        assert_eq!(
+            clean_agent_text("답변\n\n<dcp-system-reminder>unclosed"),
+            "답변"
+        );
         assert_eq!(clean_agent_text("hello @someone@x"), "hello @someone@x");
     }
 }
@@ -326,9 +335,7 @@ impl Executor for OpencodeExecutor {
         let cwd = match validate_workspace(&self.config, ctx.job.workspace.as_deref()) {
             Ok(Some(dir)) => dir,
             Ok(None) => {
-                return ExecOutcome::failed(
-                    "opencode executor requires a workspace directory",
-                )
+                return ExecOutcome::failed("opencode executor requires a workspace directory")
             }
             Err(err) => return ExecOutcome::failed(err),
         };
@@ -351,7 +358,10 @@ struct AcpRunner {
     lines: tokio::io::Lines<BufReader<ChildStdout>>,
     stderr_buf: std::sync::Arc<std::sync::Mutex<String>>,
     progress: Option<mpsc::UnboundedSender<String>>,
-    allow_permissions: bool,
+    policy: crate::policy::ApprovalPolicy,
+    executor: String,
+    ask_approved: bool,
+    allow_override: bool,
     text: String,
     text_chars: usize,
     last_progress: Option<tokio::time::Instant>,
@@ -382,7 +392,10 @@ impl AcpRunner {
     async fn handle_inbound(&mut self, msg: &Value) -> Result<(), String> {
         let method = msg.get("method").and_then(Value::as_str);
         if method == Some("session/update") {
-            let update = msg.pointer("/params/update").cloned().unwrap_or(Value::Null);
+            let update = msg
+                .pointer("/params/update")
+                .cloned()
+                .unwrap_or(Value::Null);
             if update.get("sessionUpdate").and_then(Value::as_str) == Some("agent_message_chunk") {
                 if let Some(chunk) = update.pointer("/content/text").and_then(Value::as_str) {
                     if !chunk.is_empty() {
@@ -413,7 +426,53 @@ impl AcpRunner {
         if method.is_some() {
             if let Some(id) = msg.get("id") {
                 let result = if method == Some("session/request_permission") {
-                    if !self.allow_permissions {
+                    let params = msg.get("params").cloned().unwrap_or(Value::Null);
+                    let tc = params.get("toolCall").or_else(|| params.get("tool_call"));
+                    let tool = tc
+                        .and_then(|t| {
+                            t.get("kind")
+                                .or_else(|| t.get("name"))
+                                .or_else(|| t.get("title"))
+                                .and_then(Value::as_str)
+                        })
+                        .or_else(|| params.get("tool").and_then(Value::as_str))
+                        .unwrap_or("acp_tool");
+                    let action_value = tc
+                        .and_then(|t| {
+                            t.pointer("/rawInput/command")
+                                .or_else(|| t.get("title"))
+                                .or_else(|| t.get("rawInput"))
+                        })
+                        .cloned()
+                        .unwrap_or(Value::Null);
+                    let action = action_value
+                        .as_str()
+                        .map(str::to_string)
+                        .unwrap_or_else(|| action_value.to_string());
+                    let default = if self.allow_override {
+                        crate::policy::PolicyDecision::Allow
+                    } else {
+                        crate::policy::PolicyDecision::Ask
+                    };
+                    let decision = self.policy.evaluate_with_default(
+                        &self.executor,
+                        &serde_json::json!({ "tool": tool, "action": action }),
+                        default,
+                    );
+                    let allowed = match decision {
+                        crate::policy::PolicyDecision::Allow => true,
+                        crate::policy::PolicyDecision::Ask => {
+                            self.ask_approved || self.allow_override
+                        }
+                        crate::policy::PolicyDecision::Deny => false,
+                    };
+                    if !allowed {
+                        tracing::warn!(
+                            "[acp] permission denied for tool '{}' action '{}' ({})",
+                            tool,
+                            action.chars().take(120).collect::<String>(),
+                            decision.as_str()
+                        );
                         // Never auto-approve tool permissions from an agent.
                         serde_json::json!({ "outcome": { "outcome": "cancelled" } })
                     } else {
@@ -507,7 +566,9 @@ async fn run_acp(config: &Config, cwd: &Path, ctx: &ExecContext) -> ExecOutcome 
         .kill_on_drop(true);
     let mut child = match cmd.spawn() {
         Ok(c) => c,
-        Err(e) => return ExecOutcome::failed(format!("failed to spawn {} acp: {e}", config.opencode_bin)),
+        Err(e) => {
+            return ExecOutcome::failed(format!("failed to spawn {} acp: {e}", config.opencode_bin))
+        }
     };
     let Some(stdin) = child.stdin.take() else {
         return ExecOutcome::failed("failed to open acp stdin");
@@ -575,15 +636,15 @@ async fn run_acp(config: &Config, cwd: &Path, ctx: &ExecContext) -> ExecOutcome 
         .map(str::to_string);
     let prompt = ctx.job.prompt.clone();
     let cwd_str = cwd.to_string_lossy().to_string();
-    // Default allow for now; callers can opt into rejection with
-    // `"acp_permission": "reject"` (or `"deny"`).
-    let allow_permissions = ctx
+    // Per-tool ACP permission requests are evaluated against the approval
+    // policy; unattended tools fail closed unless explicitly allowed.
+    let allow_override = ctx
         .job
         .options
         .get("acp_permission")
         .and_then(Value::as_str)
         .map(|v| matches!(v.to_ascii_lowercase().as_str(), "allow" | "allow_once"))
-        .unwrap_or(true);
+        .unwrap_or(false);
     let mut current_session_id = prior_session.clone();
 
     let mut client = AcpRunner {
@@ -591,7 +652,10 @@ async fn run_acp(config: &Config, cwd: &Path, ctx: &ExecContext) -> ExecOutcome 
         lines: BufReader::new(stdout).lines(),
         stderr_buf,
         progress: ctx.progress.clone(),
-        allow_permissions,
+        policy: crate::policy::ApprovalPolicy::from_json(&config.features.approval_policy_json),
+        executor: ctx.job.executor.clone(),
+        ask_approved: ctx.job.approved == Some(true),
+        allow_override,
         text: String::new(),
         text_chars: 0,
         last_progress: None,
@@ -706,7 +770,10 @@ async fn run_acp(config: &Config, cwd: &Path, ctx: &ExecContext) -> ExecOutcome 
             status: "timeout".into(),
             output,
             exit_code: None,
-            error: Some(format!("execution timed out after {}s", ctx.timeout.as_secs())),
+            error: Some(format!(
+                "execution timed out after {}s",
+                ctx.timeout.as_secs()
+            )),
             session_id: current_session_id,
         },
     }
@@ -752,17 +819,11 @@ impl Executor for ComputeUseExecutor {
 
     async fn run(&self, ctx: ExecContext) -> ExecOutcome {
         let Some(image) = self.config.compute_image.clone() else {
-            return ExecOutcome::failed(
-                "compute-use not configured: set HARNESS_COMPUTE_IMAGE",
-            );
+            return ExecOutcome::failed("compute-use not configured: set HARNESS_COMPUTE_IMAGE");
         };
         let approved = ctx.job.approved == Some(true);
-        let mut args: Vec<String> = vec![
-            "run".into(),
-            "--rm".into(),
-            "-i".into(),
-            "--network".into(),
-        ];
+        let mut args: Vec<String> =
+            vec!["run".into(), "--rm".into(), "-i".into(), "--network".into()];
         let network = if approved {
             ctx.job
                 .options

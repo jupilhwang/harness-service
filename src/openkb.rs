@@ -40,7 +40,28 @@ pub trait OpenKb: Send + Sync {
         depth: u32,
         relation: Option<&str>,
     ) -> Result<Vec<Value>, String>;
+    /// Project-scoped traversal; global (project-less) blocks are included.
+    /// Default delegates so lightweight test backends stay compatible.
+    async fn traverse_scoped(
+        &self,
+        label: &str,
+        depth: u32,
+        relation: Option<&str>,
+        project: Option<&str>,
+    ) -> Result<Vec<Value>, String> {
+        let _ = project;
+        self.traverse(label, depth, relation).await
+    }
     async fn recall(&self, trigger: &str, project: Option<&str>) -> Result<Value, String>;
+    async fn recall_query(
+        &self,
+        trigger: &str,
+        project: Option<&str>,
+        query: Option<&str>,
+    ) -> Result<Value, String> {
+        let _ = query;
+        self.recall(trigger, project).await
+    }
 }
 
 #[derive(Clone)]
@@ -137,10 +158,16 @@ impl OpenKb for CliOpenKb {
             args.extend(["--outcome".into(), o.clone()]);
         }
         if let Some(p) = &block.project {
-            args.extend(["--scope".into(), "project".into(), "--project".into(), p.clone()]);
+            args.extend([
+                "--scope".into(),
+                "project".into(),
+                "--project".into(),
+                p.clone(),
+            ]);
         }
         if !block.related_to.is_empty() {
-            let links = serde_json::to_string(&block.related_to).unwrap_or_else(|_| "[]".to_string());
+            let links =
+                serde_json::to_string(&block.related_to).unwrap_or_else(|_| "[]".to_string());
             args.extend(["--related-to".into(), links]);
         }
         let (ok, stdout, stderr) = self.run(&args).await?;
@@ -227,6 +254,16 @@ impl OpenKb for CliOpenKb {
         depth: u32,
         relation: Option<&str>,
     ) -> Result<Vec<Value>, String> {
+        self.traverse_scoped(label, depth, relation, None).await
+    }
+
+    async fn traverse_scoped(
+        &self,
+        label: &str,
+        depth: u32,
+        relation: Option<&str>,
+        project: Option<&str>,
+    ) -> Result<Vec<Value>, String> {
         let mut args: Vec<String> = vec![
             "memory".into(),
             "traverse".into(),
@@ -238,6 +275,9 @@ impl OpenKb for CliOpenKb {
         ];
         if let Some(relation) = relation {
             args.extend(["--relation".into(), relation.into()]);
+        }
+        if let Some(project) = project.map(str::trim).filter(|p| !p.is_empty()) {
+            args.extend(["--project".into(), project.into()]);
         }
         let (ok, stdout, stderr) = self.run(&args).await?;
         if !ok {
@@ -251,6 +291,15 @@ impl OpenKb for CliOpenKb {
     }
 
     async fn recall(&self, trigger: &str, project: Option<&str>) -> Result<Value, String> {
+        self.recall_query(trigger, project, None).await
+    }
+
+    async fn recall_query(
+        &self,
+        trigger: &str,
+        project: Option<&str>,
+        query: Option<&str>,
+    ) -> Result<Value, String> {
         let mut args: Vec<String> = vec![
             "memory".into(),
             "recall".into(),
@@ -261,6 +310,9 @@ impl OpenKb for CliOpenKb {
         if let Some(project) = project {
             args.extend(["--project".into(), project.into()]);
         }
+        if let Some(query) = query.map(str::trim).filter(|q| !q.is_empty()) {
+            args.extend(["--query".into(), query.into()]);
+        }
         let (ok, stdout, stderr) = self.run(&args).await?;
         if !ok {
             return Err(format!(
@@ -269,18 +321,32 @@ impl OpenKb for CliOpenKb {
                 truncate(&stdout, 300)
             ));
         }
-        serde_json::from_str(stdout.trim())
-            .map_err(|e| format!("invalid recall JSON: {e}"))
+        serde_json::from_str(stdout.trim()).map_err(|e| format!("invalid recall JSON: {e}"))
     }
 }
 
 fn parse_traverse(stdout: &str) -> Result<Vec<Value>, String> {
-    let parsed: Value = serde_json::from_str(stdout.trim())
-        .map_err(|e| format!("invalid traverse JSON: {e}"))?;
+    let parsed: Value =
+        serde_json::from_str(stdout.trim()).map_err(|e| format!("invalid traverse JSON: {e}"))?;
     match parsed.get("result") {
         Some(Value::Array(items)) => Ok(items.clone()),
-        _ => Err(format!("invalid traverse result: {}", truncate(stdout, 200))),
+        _ => Err(format!(
+            "invalid traverse result: {}",
+            truncate(stdout, 200)
+        )),
     }
+}
+
+fn block_project(block: &Value) -> Option<&str> {
+    block
+        .get("project")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+}
+
+fn block_archived(block: &Value) -> bool {
+    block.get("archived").and_then(Value::as_bool) == Some(true)
 }
 
 fn related_links(block: &Value) -> Vec<(String, String)> {
@@ -379,8 +445,26 @@ impl OpenKb for MemoryOpenKb {
         depth: u32,
         relation: Option<&str>,
     ) -> Result<Vec<Value>, String> {
+        self.traverse_scoped(label, depth, relation, None).await
+    }
+
+    async fn traverse_scoped(
+        &self,
+        label: &str,
+        depth: u32,
+        relation: Option<&str>,
+        project: Option<&str>,
+    ) -> Result<Vec<Value>, String> {
+        let project = project.map(str::trim).filter(|p| !p.is_empty());
         let blocks = self.blocks.lock().unwrap();
-        let mut hits: Vec<(String, u32)> = Vec::new();
+        if let Some(start) = blocks.get(label) {
+            if block_archived(start)
+                || project.is_some_and(|p| block_project(start).is_some_and(|sp| sp != p))
+            {
+                return Ok(vec![]);
+            }
+        }
+        let mut hits: Vec<(String, u32, String)> = Vec::new();
         let mut visited: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut queue: VecDeque<(String, u32)> = VecDeque::new();
         visited.insert(label.to_string());
@@ -396,8 +480,17 @@ impl OpenKb for MemoryOpenKb {
                 if relation.is_some_and(|r| r != rel) {
                     continue;
                 }
+                if let Some(next_block) = blocks.get(&next) {
+                    if block_archived(next_block) {
+                        continue;
+                    }
+                    if project.is_some_and(|p| block_project(next_block).is_some_and(|np| np != p))
+                    {
+                        continue;
+                    }
+                }
                 if visited.insert(next.clone()) {
-                    hits.push((next.clone(), d + 1));
+                    hits.push((next.clone(), d + 1, rel));
                     queue.push_back((next, d + 1));
                 }
             }
@@ -405,12 +498,14 @@ impl OpenKb for MemoryOpenKb {
         hits.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
         Ok(hits
             .into_iter()
-            .map(|(label, depth)| serde_json::json!({"label": label, "depth": depth}))
+            .map(|(label, depth, relation)| {
+                serde_json::json!({"label": label, "depth": depth, "relation": relation})
+            })
             .collect())
     }
 
     async fn recall(&self, trigger: &str, project: Option<&str>) -> Result<Value, String> {
-        let blocks: Vec<Value> = self
+        let mut blocks: Vec<Value> = self
             .blocks
             .lock()
             .unwrap()
@@ -418,11 +513,47 @@ impl OpenKb for MemoryOpenKb {
             .filter(|block| block.get("archived").and_then(Value::as_bool) != Some(true))
             .cloned()
             .collect();
+        blocks.sort_by(|a, b| {
+            a.get("label")
+                .and_then(Value::as_str)
+                .cmp(&b.get("label").and_then(Value::as_str))
+        });
         Ok(serde_json::json!({
             "trigger": trigger,
             "project": project,
             "blocks": blocks,
         }))
+    }
+
+    async fn recall_query(
+        &self,
+        trigger: &str,
+        project: Option<&str>,
+        query: Option<&str>,
+    ) -> Result<Value, String> {
+        let mut value = self.recall(trigger, project).await?;
+        let terms: Vec<String> = query
+            .map(|q| {
+                q.to_ascii_lowercase()
+                    .split_whitespace()
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !terms.is_empty() {
+            if let Some(blocks) = value.get_mut("blocks").and_then(Value::as_array_mut) {
+                blocks.sort_by_key(|block| {
+                    let text = block
+                        .get("content")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_ascii_lowercase();
+                    let score = terms.iter().filter(|t| text.contains(*t)).count();
+                    std::cmp::Reverse(score)
+                });
+            }
+        }
+        Ok(value)
     }
 }
 
@@ -456,10 +587,15 @@ mod tests {
     #[tokio::test]
     async fn memory_traverse_is_depth_and_relation_limited() {
         let kb = MemoryOpenKb::default();
-        kb.memory_set(&block("a", vec![("b", "evidenced_by"), ("c", "derived_from")]))
+        kb.memory_set(&block(
+            "a",
+            vec![("b", "evidenced_by"), ("c", "derived_from")],
+        ))
+        .await
+        .unwrap();
+        kb.memory_set(&block("b", vec![("d", "evidenced_by")]))
             .await
             .unwrap();
-        kb.memory_set(&block("b", vec![("d", "evidenced_by")])).await.unwrap();
         let all = kb.traverse("a", 2, None).await.unwrap();
         assert_eq!(all.len(), 3);
         let one = kb.traverse("a", 1, None).await.unwrap();
@@ -467,7 +603,63 @@ mod tests {
         let typed = kb.traverse("a", 2, Some("evidenced_by")).await.unwrap();
         assert_eq!(typed.len(), 2);
         assert_eq!(typed[0]["label"], "b");
+        assert_eq!(typed[0]["relation"], "evidenced_by");
         assert_eq!(typed[1]["depth"], 2);
+    }
+
+    #[tokio::test]
+    async fn memory_traverse_scoped_filters_projects_and_archived() {
+        let kb = MemoryOpenKb::default();
+        let mut a = block("a", vec![("other", "evidenced_by"), ("global", "related")]);
+        a.project = Some("projA".into());
+        let mut other = block("other", vec![]);
+        other.project = Some("projB".into());
+        let global = block("global", vec![]);
+        kb.memory_set(&a).await.unwrap();
+        kb.memory_set(&other).await.unwrap();
+        kb.memory_set(&global).await.unwrap();
+
+        let hits = kb
+            .traverse_scoped("a", 1, None, Some("projA"))
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0]["label"], "global");
+        assert_eq!(hits[0]["relation"], "related");
+        assert!(kb
+            .traverse_scoped("a", 1, None, Some("projB"))
+            .await
+            .unwrap()
+            .is_empty());
+
+        kb.memory_archive("global", true).await.unwrap();
+        assert!(kb
+            .traverse_scoped("a", 1, None, Some("projA"))
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn memory_recall_query_ranks_matching_terms_first() {
+        let kb = MemoryOpenKb::default();
+        let mut a = block("a", vec![]);
+        a.content = "database migration notes".into();
+        let mut b = block("b", vec![]);
+        b.content = "retrieval query rerank details".into();
+        kb.memory_set(&a).await.unwrap();
+        kb.memory_set(&b).await.unwrap();
+        let value = kb
+            .recall_query("before_task", None, Some("rerank query"))
+            .await
+            .unwrap();
+        let labels: Vec<&str> = value["blocks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v["label"].as_str())
+            .collect();
+        assert_eq!(labels, vec!["b", "a"]);
     }
 
     #[tokio::test]

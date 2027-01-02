@@ -111,7 +111,11 @@ async fn compute_overview(state: &AppState) -> Value {
         run_cmd("colima", &["status", "--json"], 1500),
         run_cmd(
             &runtime,
-            &["info", "--format", "{{.ServerVersion}}|{{.OperatingSystem}}"],
+            &[
+                "info",
+                "--format",
+                "{{.ServerVersion}}|{{.OperatingSystem}}"
+            ],
             2500
         ),
         run_cmd(
@@ -121,15 +125,13 @@ async fn compute_overview(state: &AppState) -> Value {
         ),
         async {
             match image.as_deref() {
-                Some(img) => {
-                    run_cmd(
-                        &runtime,
-                        &["image", "inspect", img, "--format", "{{.Id}}"],
-                        2500,
-                    )
-                    .await
-                    .ok()
-                }
+                Some(img) => run_cmd(
+                    &runtime,
+                    &["image", "inspect", img, "--format", "{{.Id}}"],
+                    2500,
+                )
+                .await
+                .ok(),
                 None => None,
             }
         }
@@ -224,7 +226,12 @@ async fn llm_overview(state: &AppState) -> Value {
         .build()
         .unwrap_or_else(|_| reqwest::Client::new());
     let mut req = client.get(format!("{base_url}/models"));
-    if let Some(key) = state.config.llm_api_key.as_deref().filter(|k| !k.trim().is_empty()) {
+    if let Some(key) = state
+        .config
+        .llm_api_key
+        .as_deref()
+        .filter(|k| !k.trim().is_empty())
+    {
         req = req.bearer_auth(key);
     }
     let (reachable, models, error) = match req.send().await {
@@ -339,10 +346,7 @@ fn recent_jobs(state: &AppState) -> Vec<Value> {
 }
 
 fn semantic_spine_overview(state: &AppState) -> Value {
-    let (events, error_patterns, task_traces) = state
-        .db
-        .status_counts()
-        .unwrap_or((0, 0, 0));
+    let (events, error_patterns, task_traces) = state.db.status_counts().unwrap_or((0, 0, 0));
     let evidence = state.db.evidence_stats().unwrap_or_default();
     let evidence_total: usize = evidence.values().sum();
     let promotions = state.db.promotions_by_kind().unwrap_or_default();
@@ -401,9 +405,8 @@ pub async fn overview(state: &AppState) -> Value {
         compute_overview(state),
         llm_overview(state)
     );
-    let status = engine::status(state).and_then(|s| {
-        serde_json::to_value(s).map_err(|e| e.to_string())
-    });
+    let status =
+        engine::status(state).and_then(|s| serde_json::to_value(s).map_err(|e| e.to_string()));
     let status_value = status.unwrap_or_else(|e| json!({"error": e}));
     let empty_events: Vec<Value> = vec![];
     let recent_events = status_value["recent_events"]

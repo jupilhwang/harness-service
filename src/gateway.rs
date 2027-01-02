@@ -329,6 +329,12 @@ impl Gateway {
                 }
             }
         };
+        if workspace.is_none() && matches!(executor.as_str(), "opencode" | "claude") {
+            return Err((
+                400,
+                format!("workspace is required for executor '{executor}'"),
+            ));
+        }
         let idempotency_key = req.idempotency_key.clone().filter(|k| !k.trim().is_empty());
         if let Some(key) = &idempotency_key {
             if let Some(existing) = self.db.find_job_by_idempotency(key).map_err(internal)? {
@@ -357,6 +363,34 @@ impl Gateway {
             .and_then(Value::as_u64)
             .unwrap_or(1)
             .clamp(1, 100) as u32;
+        if let Some(trial_val) = options.get("trial_id") {
+            let trial_id = trial_val
+                .as_u64()
+                .or_else(|| {
+                    trial_val
+                        .as_str()
+                        .and_then(|s| s.trim().parse::<u64>().ok())
+                })
+                .ok_or_else(|| {
+                    (
+                        400,
+                        "options.trial_id must be a positive integer".to_string(),
+                    )
+                })?;
+            let requested = options.get("trial_variant").and_then(Value::as_str);
+            let (variant, trial_model) =
+                crate::trials::assign_variant(&self.db, trial_id, requested)
+                    .map_err(|e| (400, e))?;
+            if let Some(obj) = options.as_object_mut() {
+                obj.entry("trial_variant".to_string())
+                    .or_insert_with(|| Value::from(variant));
+                if let Some(model) = trial_model {
+                    if obj.get("model").map(|v| v.is_null()).unwrap_or(true) {
+                        obj.insert("model".to_string(), Value::from(model));
+                    }
+                }
+            }
+        }
         let policy =
             crate::policy::ApprovalPolicy::from_json(&self.config.features.approval_policy_json);
         let decision = policy.evaluate(&executor, &options);
@@ -643,21 +677,31 @@ async fn run_job(
         cleanup(&running);
         return;
     }
-    let project = job
-        .workspace
-        .as_deref()
-        .map(|w| w.trim().trim_end_matches('/'))
-        .and_then(|w| std::path::Path::new(w).file_name())
-        .and_then(|n| n.to_str())
-        .map(str::to_string);
-    match engine::recall_with_context(&db, &config, &openkb, "before_task", project.as_deref())
-        .await
+    let project = engine::project_for_job(&job);
+    let mut recall_injection: Option<String> = None;
+    match engine::recall_with_context(
+        &db,
+        &config,
+        &openkb,
+        "before_task",
+        project.as_deref(),
+        Some(&job.prompt),
+    )
+    .await
     {
         Ok(value) => {
             let summary = value
                 .pointer("/packet/truth")
                 .map(|v| v.to_string())
                 .unwrap_or_else(|| "{}".to_string());
+            let labels = engine::recall_labels(&value);
+            if !labels.is_empty() {
+                engine::record_recall_delivery(&db, &job_id, &labels);
+                recall_injection = Some(engine::render_recall_prompt(
+                    &value,
+                    config.recall_max_chars.min(12_000),
+                ));
+            }
             let _ = db.add_job_log(
                 &job_id,
                 "context",
@@ -695,7 +739,46 @@ async fn run_job(
         (None, None)
     };
 
+    let hook_input = crate::rulepack::RuleInput {
+        event: "start".to_string(),
+        role: Some("build".to_string()),
+        tool: Some(job.executor.clone()),
+        action: Some(job.prompt.chars().take(200).collect()),
+        facts: std::collections::BTreeMap::new(),
+    };
+    let (hook_refusal, hook_injection) =
+        match crate::lifecycle::evaluate(&db, &hook_input, "active", None) {
+            Ok(result) => {
+                let rendered =
+                    crate::rulepack::render_templates(&result.delivered, &hook_input.facts);
+                if result.evaluation.decision == "refuse" {
+                    let message = if rendered.is_empty() {
+                        "refused by active rule pack".to_string()
+                    } else {
+                        format!("refused by active rule pack: {}", rendered.join(" | "))
+                    };
+                    (Some(message), String::new())
+                } else if rendered.is_empty() {
+                    (None, String::new())
+                } else {
+                    (
+                        None,
+                        format!("## Harness rules (start)\n{}\n\n", rendered.join("\n")),
+                    )
+                }
+            }
+            Err(err) => {
+                tracing::warn!("[gateway] start hook evaluation failed: {err}");
+                (None, String::new())
+            }
+        };
     let mut exec_job = job.clone();
+    if let Some(injection) = recall_injection {
+        exec_job.prompt = format!("{injection}{}", exec_job.prompt);
+    }
+    if !hook_injection.is_empty() {
+        exec_job.prompt = format!("{hook_injection}{}", exec_job.prompt);
+    }
     let mut session_generation = 0i64;
     if exec_job.executor == "opencode"
         && exec_job
@@ -734,17 +817,26 @@ async fn run_job(
         .and_then(Value::as_u64)
         .unwrap_or(config.features.default_max_attempts as u64)
         .clamp(1, 100) as u32;
-    let mut outcome = match executors.get(&job.executor) {
-        Some(executor) => {
-            executor
-                .run(ExecContext {
-                    job: exec_job,
-                    timeout,
-                    progress: progress_tx,
-                })
-                .await
+    let mut outcome = if let Some(reason) = hook_refusal {
+        let _ = db.add_job_log(
+            &job_id,
+            "context",
+            &format!("rule pack refused job: {reason}"),
+        );
+        ExecOutcome::failed(format!("rule_refused: {reason}"))
+    } else {
+        match executors.get(&job.executor) {
+            Some(executor) => {
+                executor
+                    .run(ExecContext {
+                        job: exec_job,
+                        timeout,
+                        progress: progress_tx,
+                    })
+                    .await
+            }
+            None => ExecOutcome::failed(format!("executor '{}' is not registered", job.executor)),
         }
-        None => ExecOutcome::failed(format!("executor '{}' is not registered", job.executor)),
     };
     if outcome.status == "succeeded" && crate::verification::requested(&job.options).is_some() {
         match crate::verification::run_stage(&executors, &config, &db, &job, &outcome).await {
@@ -758,7 +850,7 @@ async fn run_job(
                     &format!("verification failed: {err}"),
                 );
                 outcome.status = "failed".to_string();
-                outcome.error = Some(err);
+                outcome.error = Some(format!("verification_failed: {err}"));
             }
         }
     }

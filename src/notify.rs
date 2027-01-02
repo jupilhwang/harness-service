@@ -26,7 +26,12 @@ impl TelegramClient {
     }
 
     fn url(&self, method: &str) -> String {
-        format!("{}/bot{}/{}", self.base_url.trim_end_matches('/'), self.token, method)
+        format!(
+            "{}/bot{}/{}",
+            self.base_url.trim_end_matches('/'),
+            self.token,
+            method
+        )
     }
 
     async fn post_json(&self, method: &str, payload: Value) -> Result<Value, String> {
@@ -218,9 +223,15 @@ impl TelegramClient {
             .send()
             .await
             .map_err(|e| format!("telegram poll failed: {e}"))?;
-        let body: Value = resp.json().await.map_err(|e| format!("telegram poll json: {e}"))?;
+        let body: Value = resp
+            .json()
+            .await
+            .map_err(|e| format!("telegram poll json: {e}"))?;
         if body.get("ok").and_then(Value::as_bool) != Some(true) {
-            return Err(format!("telegram API error: {}", truncate(&body.to_string(), 200)));
+            return Err(format!(
+                "telegram API error: {}",
+                truncate(&body.to_string(), 200)
+            ));
         }
         Ok(body
             .get("result")
@@ -287,14 +298,16 @@ pub async fn notify_job_terminal(
         .insert_notification(
             "job_done",
             Some(&dedupe),
-            &serde_json::json!({ "job_id": job.id, "status": job.status, "text": text }).to_string(),
+            &serde_json::json!({ "job_id": job.id, "status": job.status, "text": text })
+                .to_string(),
         )
         .unwrap_or(false);
     if !inserted {
         return;
     }
     if !skip_telegram_send {
-        if let (Some(tg), Some(chat_id)) = (telegram, parse_tg_requester(job.requester.as_deref())) {
+        if let (Some(tg), Some(chat_id)) = (telegram, parse_tg_requester(job.requester.as_deref()))
+        {
             if let Err(err) = tg.send_message(chat_id, &text).await {
                 tracing::warn!("[notify] {err}");
             }

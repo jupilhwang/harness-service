@@ -120,16 +120,36 @@ fn clamp_event(ev: &mut EventInput) {
     }
 }
 
+fn normalize_project(project: Option<&str>) -> Option<&str> {
+    project.map(str::trim).filter(|p| !p.is_empty())
+}
+
 fn project_from_workspace(workspace: Option<&str>) -> Option<String> {
     let ws = workspace?.trim().trim_end_matches('/');
     std::path::Path::new(ws)
         .file_name()
         .and_then(|n| n.to_str())
+        .and_then(|n| normalize_project(Some(n)))
         .map(str::to_string)
 }
 
+/// Explicit `options.project` wins over the workspace basename so callers can
+/// supply a stable project id instead of relying on directory names.
+pub fn project_for_job(job: &Job) -> Option<String> {
+    normalize_project(job.options.get("project").and_then(Value::as_str))
+        .map(str::to_string)
+        .or_else(|| project_from_workspace(job.workspace.as_deref()))
+}
+
 fn event_project(ev: &EventInput) -> Option<String> {
-    project_from_workspace(ev.workspace.as_deref())
+    normalize_project(
+        ev.payload
+            .as_ref()
+            .and_then(|p| p.get("project"))
+            .and_then(Value::as_str),
+    )
+    .map(str::to_string)
+    .or_else(|| project_from_workspace(ev.workspace.as_deref()))
 }
 
 fn evidence_links(db: &Db, kind: &str, key: &str, relation: &str) -> Vec<RelatedLink> {
@@ -148,7 +168,15 @@ fn evidence_links(db: &Db, kind: &str, key: &str, relation: &str) -> Vec<Related
 
 fn filter_recall_for_project(mut value: Value, project: &str) -> Value {
     fn keep_only_project(arr: &mut Vec<Value>, project: &str) {
-        arr.retain(|b| b.get("project").and_then(Value::as_str) == Some(project));
+        arr.retain(|b| {
+            let owner = b
+                .get("project")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|p| !p.is_empty());
+            // Project-less blocks are global (e.g. cross-project learned rules).
+            owner.is_none_or(|p| p == project)
+        });
     }
     if let Some(obj) = value.as_object_mut() {
         if let Some(Value::Object(sections)) = obj.get_mut("result") {
@@ -304,14 +332,21 @@ async fn process_event(state: &AppState, ev: &EventInput) -> Result<(), String> 
             let Some(session_id) = ev.session_id.clone() else {
                 return Ok(());
             };
+            let delivery_key = format!("recall_delivery:session:{session_id}");
             let Some(session) = state
                 .db
                 .get_session(&session_id)
                 .map_err(|e| format!("db session error: {e}"))?
             else {
+                consume_recall_delivery(&state.db, &delivery_key, ev.success.unwrap_or(true));
                 return Ok(());
             };
             if session.tool_calls == 0 && ev.tools.is_empty() {
+                consume_recall_delivery(
+                    &state.db,
+                    &delivery_key,
+                    ev.success.unwrap_or(session.errors == 0),
+                );
                 state
                     .db
                     .delete_session(&session_id)
@@ -379,6 +414,7 @@ async fn process_event(state: &AppState, ev: &EventInput) -> Result<(), String> 
                     &strategy,
                 )
                 .map_err(|e| format!("db counter error: {e}"))?;
+            consume_recall_delivery(&state.db, &delivery_key, success);
             state
                 .db
                 .delete_session(&session_id)
@@ -550,9 +586,20 @@ fn redact_rule_paths(text: &str) -> String {
 fn failure_line_hint(line: &str) -> bool {
     let lower = line.to_ascii_lowercase();
     [
-        "error", "failed", "failure", "panic", "exception", "fatal", "denied",
-        "not found", "exit code", "exit status", "assertion", "cannot find",
-        "timed out", "permission",
+        "error",
+        "failed",
+        "failure",
+        "panic",
+        "exception",
+        "fatal",
+        "denied",
+        "not found",
+        "exit code",
+        "exit status",
+        "assertion",
+        "cannot find",
+        "timed out",
+        "permission",
     ]
     .iter()
     .any(|needle| lower.contains(needle))
@@ -587,16 +634,7 @@ pub(crate) fn sanitize_rule_error(raw: &str) -> Option<String> {
     }
     let braces = clean.matches('{').count() + clean.matches('}').count();
     let code_like = [
-        "const ",
-        "let ",
-        "fn ",
-        "pub ",
-        "use ",
-        "import ",
-        "def ",
-        "class ",
-        "//",
-        "/*",
+        "const ", "let ", "fn ", "pub ", "use ", "import ", "def ", "class ", "//", "/*",
     ]
     .iter()
     .any(|prefix| clean.starts_with(prefix));
@@ -743,19 +781,21 @@ pub async fn run_improve(state: &AppState, apply: bool) -> Result<ImproveReport,
                 }
             }
         }
-        report.rules.push(RuleCandidate {
-            fingerprint: fp,
-            label,
-            tool: group.tool,
-            target: redact_rule_paths(&group.target),
-            error: clean_error,
-            count: group.failures,
-            rule,
-            content,
-            written,
-            promoted: existing.is_some() || written,
-            verify_by: verify_by.clone(),
-        });
+        if !matches!(existing_outcome, Some("refuted" | "expired")) {
+            report.rules.push(RuleCandidate {
+                fingerprint: fp,
+                label,
+                tool: group.tool,
+                target: redact_rule_paths(&group.target),
+                error: clean_error,
+                count: group.failures,
+                rule,
+                content,
+                written,
+                promoted: existing.is_some() || written,
+                verify_by: verify_by.clone(),
+            });
+        }
     }
 
     let trace_counters = state
@@ -807,6 +847,11 @@ pub async fn run_improve(state: &AppState, apply: bool) -> Result<ImproveReport,
             }
         }
         if existing.is_some() {
+            let outcome = existing.as_ref().and_then(|p| p.outcome.as_deref());
+            if matches!(outcome, Some("refuted" | "expired")) {
+                let _ = artifact::remove_skill_dir(&skills_dir, &slug);
+                continue;
+            }
             candidate.path = Some(path.to_string_lossy().to_string());
             report.skills.push(candidate);
             continue;
@@ -901,19 +946,7 @@ pub async fn run_improve(state: &AppState, apply: bool) -> Result<ImproveReport,
     }
 
     if apply {
-        let mut section = String::from("## Auto-learned rules (harness-service)\n\n");
-        if report.rules.is_empty() {
-            section.push_str("- (no high-confidence auto-learned rules yet)\n");
-        }
-        for rule in &report.rules {
-            section.push_str(&format!(
-                "- {} (evidence: {}× `{}`)\n",
-                one_line(&rule.rule, 240),
-                rule.count,
-                rule.label
-            ));
-        }
-        match artifact::write_rules_section(&state.config.rules_file(), &section) {
+        match refresh_rules_file(state) {
             Ok(changed) => report.rules_file_updated = changed,
             Err(err) => report
                 .errors
@@ -921,6 +954,47 @@ pub async fn run_improve(state: &AppState, apply: bool) -> Result<ImproveReport,
         }
     }
     Ok(report)
+}
+
+/// Rebuild the auto-learned rules section from current counters, excluding
+/// refuted/expired promotions so they stop shipping to agents.
+pub fn refresh_rules_file(state: &AppState) -> Result<bool, String> {
+    let min_errors = state.config.min_errors;
+    let counters = state
+        .db
+        .counters("error_fingerprint")
+        .map_err(|e| format!("db error: {e}"))?;
+    let mut lines: Vec<String> = Vec::new();
+    for group in counters.into_iter().filter(|c| c.failures >= min_errors) {
+        let fp = sanitize_fingerprint(&group.key);
+        let label = format!("ErrorPattern_Auto_{fp}");
+        let outcome = state
+            .db
+            .get_promotion(&label)
+            .map_err(|e| e.to_string())?
+            .and_then(|p| p.outcome);
+        if matches!(outcome.as_deref(), Some("refuted" | "expired")) {
+            continue;
+        }
+        let Some((rule, _, _)) = render_rule_components(&group) else {
+            continue;
+        };
+        lines.push(format!(
+            "- {} (evidence: {}× `{}`)",
+            one_line(&rule, 240),
+            group.failures,
+            label
+        ));
+    }
+    let mut section = String::from("## Auto-learned rules (harness-service)\n\n");
+    if lines.is_empty() {
+        section.push_str("- (no high-confidence auto-learned rules yet)\n");
+    }
+    for line in lines {
+        section.push_str(&line);
+        section.push('\n');
+    }
+    artifact::write_rules_section(&state.config.rules_file(), &section).map_err(|e| e.to_string())
 }
 
 /// Bound the openkb recall payload before it reaches a model context.
@@ -1064,24 +1138,173 @@ fn apply_recall_cap(mut value: Value, config: &Config) -> (Value, Value) {
     (value, truncation)
 }
 
-fn collect_recalled_labels(value: &Value, out: &mut BTreeSet<String>) {
-    let mut push_blocks = |arr: &[Value]| {
+fn collect_recalled_labels(value: &Value) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    let push_blocks = |arr: &[Value], seen: &mut BTreeSet<String>, out: &mut Vec<String>| {
         for block in arr {
             if let Some(label) = block.get("label").and_then(Value::as_str) {
-                out.insert(label.to_string());
+                if seen.insert(label.to_string()) {
+                    out.push(label.to_string());
+                }
             }
         }
     };
     if let Some(blocks) = value.get("blocks").and_then(Value::as_array) {
-        push_blocks(blocks);
+        push_blocks(blocks, &mut seen, &mut out);
     }
     if let Some(sections) = value.get("result").and_then(Value::as_object) {
         for section in sections.values() {
             if let Some(blocks) = section.as_array() {
-                push_blocks(blocks);
+                push_blocks(blocks, &mut seen, &mut out);
             }
         }
     }
+    out
+}
+
+fn collect_recalled_projects(value: &Value) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    let push_blocks = |arr: &[Value], out: &mut BTreeMap<String, String>| {
+        for block in arr {
+            let Some(label) = block.get("label").and_then(Value::as_str) else {
+                continue;
+            };
+            let project = block
+                .get("project")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|p| !p.is_empty());
+            if let Some(project) = project {
+                out.insert(label.to_string(), project.to_string());
+            }
+        }
+    };
+    if let Some(blocks) = value.get("blocks").and_then(Value::as_array) {
+        push_blocks(blocks, &mut out);
+    }
+    if let Some(sections) = value.get("result").and_then(Value::as_object) {
+        for section in sections.values() {
+            if let Some(blocks) = section.as_array() {
+                push_blocks(blocks, &mut out);
+            }
+        }
+    }
+    out
+}
+
+/// Labels recalled (ranked order) for delivery/usage attribution.
+pub fn recall_labels(value: &Value) -> Vec<String> {
+    collect_recalled_labels(value)
+}
+
+fn delivery_labels(db: &Db, key: &str) -> Vec<String> {
+    db.kv_get(key)
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|value| value.get("labels").and_then(Value::as_array).cloned())
+        .map(|items| {
+            items
+                .into_iter()
+                .filter_map(|item| item.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub fn record_recall_delivery(db: &Db, job_id: &str, labels: &[String]) {
+    if labels.is_empty() {
+        return;
+    }
+    let key = format!("recall_delivery:{job_id}");
+    let mut merged = delivery_labels(db, &key);
+    let mut seen: BTreeSet<String> = merged.iter().cloned().collect();
+    let mut newly = Vec::new();
+    for label in labels {
+        if seen.insert(label.clone()) {
+            merged.push(label.clone());
+            newly.push(label.clone());
+        }
+    }
+    if newly.is_empty() {
+        return;
+    }
+    let payload = serde_json::json!({ "labels": merged, "at": now_rfc3339() });
+    let _ = db.kv_set(&key, &payload.to_string());
+    for label in newly {
+        bump_promotion_usage(db, &label, None);
+    }
+}
+
+fn consume_recall_delivery(db: &Db, key: &str, success: bool) {
+    let labels = delivery_labels(db, key);
+    if labels.is_empty() {
+        return;
+    }
+    let mut seen = BTreeSet::new();
+    for label in labels {
+        if seen.insert(label.clone()) {
+            bump_promotion_usage(db, &label, Some(success));
+        }
+    }
+    let cleared = serde_json::json!({ "labels": [], "at": now_rfc3339() });
+    let _ = db.kv_set(key, &cleared.to_string());
+}
+
+fn usage_key(label: &str) -> String {
+    format!("promotion_usage:{label}")
+}
+
+fn promotion_usage(db: &Db, label: &str) -> (usize, usize, usize) {
+    let value = db
+        .kv_get(&usage_key(label))
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .unwrap_or(Value::Null);
+    let get = |key: &str| value.get(key).and_then(Value::as_u64).unwrap_or(0) as usize;
+    (get("delivered"), get("successes"), get("failures"))
+}
+
+fn bump_promotion_usage(db: &Db, label: &str, success: Option<bool>) {
+    let (mut delivered, mut successes, mut failures) = promotion_usage(db, label);
+    match success {
+        None => delivered += 1,
+        Some(true) => successes += 1,
+        Some(false) => failures += 1,
+    }
+    let value = serde_json::json!({
+        "delivered": delivered,
+        "successes": successes,
+        "failures": failures,
+        "last_at": now_rfc3339(),
+    });
+    let _ = db.kv_set(&usage_key(label), &value.to_string());
+}
+
+/// Compact, bounded recall payload injected into an executor prompt.
+pub fn render_recall_prompt(value: &Value, max_chars: usize) -> String {
+    let blocks = value
+        .get("blocks")
+        .or_else(|| value.pointer("/result"))
+        .cloned()
+        .unwrap_or(Value::Null);
+    let compact = serde_json::json!({
+        "trigger": value.pointer("/packet/truth/trigger"),
+        "project": value.pointer("/packet/truth/project"),
+        "blocks": blocks,
+        "documents": value.get("documents"),
+        "entities": value.get("entities"),
+        "links": value.get("links"),
+        "matters_now": value.pointer("/packet/matters_now"),
+        "next": value.pointer("/packet/next"),
+    });
+    let text = serde_json::to_string(&compact).unwrap_or_else(|_| "{}".to_string());
+    let bounded = truncate_chars(&text, max_chars.max(256));
+    format!(
+        "## Harness recall (before_task)\nThe following project memory and live harness context was retrieved before this task.\n```json\n{bounded}\n```\n\n## Task\n"
+    )
 }
 
 pub async fn recall(
@@ -1089,17 +1312,55 @@ pub async fn recall(
     trigger: &str,
     project: Option<&str>,
 ) -> Result<Value, String> {
-    recall_with_context(&state.db, &state.config, &state.openkb, trigger, project).await
+    recall_with_query(state, trigger, project, None).await
 }
 
-/// Recall from openkb, enforce project scope, and attach the live harness
-/// execution context plus graph traversal links for the recalled entities.
+pub async fn recall_with_query(
+    state: &AppState,
+    trigger: &str,
+    project: Option<&str>,
+    query: Option<&str>,
+) -> Result<Value, String> {
+    recall_with_context(
+        &state.db,
+        &state.config,
+        &state.openkb,
+        trigger,
+        project,
+        query,
+    )
+    .await
+}
+
+/// Recall through the API/MCP surface and attribute delivered blocks to a
+/// client session so session-end can record success/failure usage.
+pub async fn recall_with_query_session(
+    state: &AppState,
+    trigger: &str,
+    project: Option<&str>,
+    query: Option<&str>,
+    session_id: Option<&str>,
+) -> Result<Value, String> {
+    let value = recall_with_query(state, trigger, project, query).await?;
+    if let Some(session_id) = session_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let labels = recall_labels(&value);
+        if !labels.is_empty() {
+            record_recall_delivery(&state.db, &format!("session:{session_id}"), &labels);
+        }
+    }
+    Ok(value)
+}
+
+/// Recall from openkb (optionally query-ranked), enforce project/global scope,
+/// and attach live harness context, graph links, and documents. Only the
+/// openkb portion is cached; live state is rebuilt on every call.
 pub async fn recall_with_context(
     db: &Db,
     config: &Config,
     openkb: &Arc<dyn OpenKb>,
     trigger: &str,
     project: Option<&str>,
+    query: Option<&str>,
 ) -> Result<Value, String> {
     const TRIGGERS: [&str; 4] = [
         "session_start",
@@ -1113,43 +1374,74 @@ pub async fn recall_with_context(
             TRIGGERS.join("|")
         ));
     }
-    let cache_key = format!("recall_cache:{}:{}", trigger, project.unwrap_or("_"));
+    let project = normalize_project(project);
+    let query = query.map(str::trim).filter(|q| !q.is_empty());
+    let query_hash = query.map(hash16).unwrap_or_default();
+    let cache_key = format!(
+        "recall_cache:{}:{}:{}",
+        trigger,
+        project.unwrap_or("_"),
+        query_hash
+    );
     let cache_ttl = config.features.recall_cache_ttl_secs;
+    let mut cached_result: Option<(Value, Value)> = None;
     if cache_ttl > 0 {
         let now_epoch = chrono::Utc::now().timestamp().max(0) as u64;
         if let Ok(Some(raw)) = db.kv_get(&cache_key) {
             if let Ok(cached) = serde_json::from_str::<Value>(&raw) {
-                if cached
+                let fresh = cached
                     .get("expires_at")
                     .and_then(Value::as_u64)
-                    .is_some_and(|exp| exp > now_epoch)
-                {
-                    if let Some(payload) = cached
+                    .is_some_and(|exp| exp > now_epoch);
+                if fresh {
+                    let payload = cached
                         .get("payload_json")
                         .and_then(Value::as_str)
+                        .and_then(|text| serde_json::from_str::<Value>(text).ok());
+                    let truncation = cached
+                        .get("truncation_json")
+                        .and_then(Value::as_str)
                         .and_then(|text| serde_json::from_str::<Value>(text).ok())
-                    {
-                        return Ok(payload);
+                        .unwrap_or(Value::Null);
+                    if let Some(payload) = payload {
+                        cached_result = Some((payload, truncation));
                     }
                 }
             }
         }
     }
-    let mut value = openkb.recall(trigger, project).await?;
-    if let Some(project) = project.map(str::trim).filter(|p| !p.is_empty()) {
-        // openkb recall also returns project-less global blocks; scope to the requested project.
-        value = filter_recall_for_project(value, project);
-    }
-    let (mut value, mut truncation) = apply_recall_cap(value, config);
+    let (mut value, truncation) = match cached_result {
+        Some(pair) => pair,
+        None => {
+            let mut value = openkb.recall_query(trigger, project, query).await?;
+            if let Some(project) = project {
+                // Keep global (project-less) blocks plus this project's blocks.
+                value = filter_recall_for_project(value, project);
+            }
+            let (value, truncation) = apply_recall_cap(value, config);
+            if cache_ttl > 0 {
+                let expires_at = chrono::Utc::now().timestamp().max(0) as u64 + cache_ttl;
+                let wrapper = serde_json::json!({
+                    "expires_at": expires_at,
+                    "payload_json": serde_json::to_string(&value).unwrap_or_else(|_| "{}".into()),
+                    "truncation_json": serde_json::to_string(&truncation).unwrap_or_else(|_| "{}".into()),
+                });
+                let _ = db.kv_set(&cache_key, &wrapper.to_string());
+            }
+            (value, truncation)
+        }
+    };
 
-    let mut label_set = BTreeSet::new();
-    collect_recalled_labels(&value, &mut label_set);
-    let labels: Vec<String> = label_set.into_iter().collect();
+    let labels = collect_recalled_labels(&value);
+    let recalled_projects = collect_recalled_projects(&value);
     let mut tasks = tokio::task::JoinSet::new();
     for label in labels.iter().take(10).cloned() {
         let kb = openkb.clone();
+        let scope = project
+            .map(str::to_string)
+            .or_else(|| recalled_projects.get(&label).cloned());
         tasks.spawn(async move {
-            let result = kb.traverse(&label, 1, None).await;
+            let result = kb.traverse_scoped(&label, 1, None, scope.as_deref()).await;
             (label, result)
         });
     }
@@ -1166,16 +1458,43 @@ pub async fn recall_with_context(
         }
     }
     let mut links: Vec<Value> = Vec::new();
+    let mut seen_links: BTreeSet<(String, String, String)> = BTreeSet::new();
     for label in labels.iter().take(10) {
         let Some(items) = traversed.get(label) else {
             continue;
         };
-        for item in items.iter().take(10) {
+        let mut per_source = 0;
+        for item in items {
+            let Some(target) = item
+                .get("label")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+            else {
+                continue;
+            };
+            if target == label {
+                continue;
+            }
+            let relation = item
+                .get("relation")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|r| !r.is_empty())
+                .unwrap_or("related");
+            if !seen_links.insert((label.clone(), target.to_string(), relation.to_string())) {
+                continue;
+            }
             links.push(serde_json::json!({
                 "from": label,
-                "label": item.get("label").cloned().unwrap_or(Value::Null),
+                "label": target,
                 "depth": item.get("depth").cloned().unwrap_or(Value::from(1)),
+                "relation": relation,
             }));
+            per_source += 1;
+            if per_source >= 10 {
+                break;
+            }
         }
     }
 
@@ -1212,33 +1531,14 @@ pub async fn recall_with_context(
         .collect();
     let evidence_total: usize = evidence_stats.values().sum();
     let promotions_total: usize = promotions.values().sum();
-    let mut documents = crate::vault::recall_documents(config, project);
     let max_chars = config.recall_max_chars.max(1);
     let max_blocks = config.recall_max_blocks.max(1);
-    let mut used_chars = truncation
-        .get("payload_chars")
-        .and_then(Value::as_u64)
-        .unwrap_or(0) as usize;
+    let mut documents = crate::vault::recall_documents(config, project);
+    if documents.len() > max_blocks {
+        documents.truncate(max_blocks);
+    }
     let original_docs = documents.len();
-    let mut kept_docs = Vec::new();
-    for doc in documents.drain(..) {
-        let size = serde_json::to_string(&doc)
-            .map(|serialized| serialized.chars().count())
-            .unwrap_or(0);
-        if kept_docs.len() >= max_blocks || used_chars.saturating_add(size) > max_chars {
-            continue;
-        }
-        used_chars += size;
-        kept_docs.push(doc);
-    }
-    let omitted_docs = original_docs.saturating_sub(kept_docs.len());
-    if omitted_docs > 0 {
-        if let Some(obj) = truncation.as_object_mut() {
-            obj.insert("truncated".into(), Value::Bool(true));
-            obj.insert("omitted_documents".into(), Value::from(omitted_docs));
-        }
-    }
-    let documents = kept_docs;
+    let original_links = links.len();
     let truth = serde_json::json!({
         "trigger": trigger,
         "project": project,
@@ -1314,14 +1614,56 @@ pub async fn recall_with_context(
             }),
         );
     }
-    if cache_ttl > 0 {
-        let expires_at = chrono::Utc::now().timestamp().max(0) as u64 + cache_ttl;
-        if let Ok(payload_json) = serde_json::to_string(&value) {
-            let wrapper = serde_json::json!({
-                "expires_at": expires_at,
-                "payload_json": payload_json,
-            });
-            let _ = db.kv_set(&cache_key, &wrapper.to_string());
+    // Enforce total serialized payload budget (blocks + links + context + docs + packet).
+    let payload_chars = |v: &Value| {
+        serde_json::to_string(v)
+            .map(|s| s.chars().count())
+            .unwrap_or(0)
+    };
+    while payload_chars(&value) > max_chars {
+        let docs_len = value
+            .get("documents")
+            .and_then(Value::as_array)
+            .map(|a| a.len())
+            .unwrap_or(0);
+        let links_len = value
+            .get("links")
+            .and_then(Value::as_array)
+            .map(|a| a.len())
+            .unwrap_or(0);
+        if docs_len > 0 {
+            if let Some(Value::Array(arr)) = value.get_mut("documents") {
+                arr.pop();
+            }
+            let kept = docs_len - 1;
+            if let Some(t) = value.get_mut("packet").and_then(|p| p.get_mut("truth")) {
+                t["documents"] = Value::from(kept);
+            }
+            if let Some(tr) = value.get_mut("truncation").and_then(Value::as_object_mut) {
+                tr.insert("truncated".into(), Value::Bool(true));
+                tr.insert(
+                    "omitted_documents".into(),
+                    Value::from(original_docs.saturating_sub(kept)),
+                );
+            }
+        } else if links_len > 0 {
+            if let Some(Value::Array(arr)) = value.get_mut("links") {
+                arr.pop();
+            }
+            let kept = links_len - 1;
+            if let Some(t) = value.get_mut("packet").and_then(|p| p.get_mut("truth")) {
+                t["links"] = Value::from(kept);
+                t["recall_truncated"] = Value::Bool(true);
+            }
+            if let Some(tr) = value.get_mut("truncation").and_then(Value::as_object_mut) {
+                tr.insert("truncated".into(), Value::Bool(true));
+                tr.insert(
+                    "omitted_links".into(),
+                    Value::from(original_links.saturating_sub(kept)),
+                );
+            }
+        } else {
+            break;
         }
     }
     Ok(value)
@@ -1332,6 +1674,7 @@ pub struct VerifyReport {
     pub checked: usize,
     pub confirmed: Vec<String>,
     pub refuted: Vec<String>,
+    pub expired: Vec<String>,
     pub skipped: usize,
     pub errors: Vec<String>,
 }
@@ -1377,6 +1720,7 @@ pub async fn auto_verify_due(state: &AppState) -> VerifyReport {
             report.skipped += 1;
             continue;
         };
+        let (delivered, usage_successes, usage_failures) = promotion_usage(&state.db, &label);
         let (outcome, notes) = match promotion.kind.as_str() {
             "rule" => {
                 let Some(counter) = state
@@ -1389,11 +1733,18 @@ pub async fn auto_verify_due(state: &AppState) -> VerifyReport {
                     continue;
                 };
                 let failures = counter.failures;
-                if failures <= baseline_failures {
+                if delivered == 0 {
+                    (
+                        "expired",
+                        format!(
+                            "rule was never delivered during verification window (failures {failures}, baseline {baseline_failures})"
+                        ),
+                    )
+                } else if failures <= baseline_failures {
                     (
                         "confirmed",
                         format!(
-                            "error failures stayed at {failures} (baseline {baseline_failures})"
+                            "error failures stayed at {failures} after {delivered} delivery(ies) (baseline {baseline_failures}, usage failures {usage_failures})"
                         ),
                     )
                 } else {
@@ -1413,16 +1764,25 @@ pub async fn auto_verify_due(state: &AppState) -> VerifyReport {
                     let _ = state.db.set_promotion_key(&label, &counter.key);
                 }
                 let successes = counter.successes;
-                if successes > baseline_successes {
+                if delivered == 0 {
+                    (
+                        "expired",
+                        format!(
+                            "skill was never delivered during verification window (successes {successes})"
+                        ),
+                    )
+                } else if usage_successes > 0 && successes >= baseline_successes {
                     (
                         "confirmed",
-                        format!("task successes rose from {baseline_successes} to {successes}"),
+                        format!(
+                            "skill delivered {delivered} time(s) with {usage_successes} successful task(s)"
+                        ),
                     )
                 } else {
                     (
                         "refuted",
                         format!(
-                            "task successes stayed at {successes} (baseline {baseline_successes})"
+                            "skill delivered {delivered} time(s) without confirmed success (task successes {baseline_successes}->{successes}, usage successes {usage_successes})"
                         ),
                     )
                 }
@@ -1433,31 +1793,109 @@ pub async fn auto_verify_due(state: &AppState) -> VerifyReport {
             }
         };
         report.checked += 1;
-        if outcome == "refuted" {
+        if matches!(outcome, "refuted" | "expired") {
             if let Err(err) = state.openkb.memory_archive(&label, true).await {
                 report.errors.push(format!("archive {label} failed: {err}"));
                 continue;
             }
+            if promotion.kind == "skill" {
+                let slug = label.strip_prefix("SkillDraft_").unwrap_or(&label);
+                let _ = artifact::remove_skill_dir(&state.config.skills_dir(), slug);
+            }
         }
         match update_review_outcome(state, review.id, outcome, Some(&notes)).await {
-            Ok(Some(_)) => {
-                if outcome == "confirmed" {
-                    report.confirmed.push(label.clone());
-                } else {
-                    report.refuted.push(label.clone());
-                }
-            }
+            Ok(Some(_)) => match outcome {
+                "confirmed" => report.confirmed.push(label.clone()),
+                "expired" => report.expired.push(label.clone()),
+                _ => report.refuted.push(label.clone()),
+            },
             Ok(None) => report.errors.push(format!("review {} vanished", review.id)),
             Err(err) => report.errors.push(format!("review {}: {err}", review.id)),
         }
     }
+    if let Err(err) = refresh_rules_file(state) {
+        report.errors.push(format!("refresh rules file: {err}"));
+    }
     report
+}
+
+fn record_job_trial(db: &Db, job: &Job) {
+    let Some(trial_id) = job.options.get("trial_id").and_then(|v| {
+        v.as_u64()
+            .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+    }) else {
+        return;
+    };
+    let Some(variant) = job
+        .options
+        .get("trial_variant")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    else {
+        return;
+    };
+    let latency_ms = match (
+        job.started_at
+            .as_deref()
+            .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok()),
+        job.finished_at
+            .as_deref()
+            .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok()),
+    ) {
+        (Some(start), Some(end)) => (end - start).num_milliseconds().max(0) as u64,
+        _ => 0,
+    };
+    let run = crate::trials::ExperimentRun {
+        variant: variant.to_string(),
+        model: job
+            .options
+            .get("model")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        holdout: job
+            .options
+            .get("trial_holdout")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        success: job.status == "succeeded",
+        score: None,
+        tokens: None,
+        cost_usd: None,
+        latency_ms: Some(latency_ms),
+        notes: job.error.clone(),
+        created_at: crate::db::now_rfc3339(),
+    };
+    if let Err(err) = crate::trials::add_run(db, trial_id, run) {
+        tracing::debug!("[engine] trial run not recorded for job {}: {err}", job.id);
+    }
 }
 
 pub async fn record_execution(db: &Db, openkb: &dyn OpenKb, job: &Job) {
     if !db.claim_execution_feedback(&job.id).unwrap_or(false) {
         return;
     }
+    if let Some(raw) = db
+        .kv_get(&format!("recall_delivery:{}", job.id))
+        .ok()
+        .flatten()
+    {
+        if let Ok(payload) = serde_json::from_str::<Value>(&raw) {
+            let mut seen = BTreeSet::new();
+            for label in payload
+                .get("labels")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+            {
+                if seen.insert(label.to_string()) {
+                    bump_promotion_usage(db, label, Some(job.status == "succeeded"));
+                }
+            }
+        }
+    }
+    record_job_trial(db, job);
     let raw_sig = if job.prompt.trim().is_empty() {
         job.id.clone()
     } else {
@@ -1466,7 +1904,7 @@ pub async fn record_execution(db: &Db, openkb: &dyn OpenKb, job: &Job) {
     let signature = normalize_task_signature(&raw_sig);
     let success = job.status == "succeeded";
     let strategy = format!("Executed via {} executor", job.executor);
-    let project = project_from_workspace(job.workspace.as_deref());
+    let project = project_for_job(job);
     let label = format!("ReasoningTrace_job_{}", safe_token(&job.id, 24));
     if let Err(err) = db.bump_trace_counter(&signature, success, &job.executor, &strategy) {
         tracing::warn!("[gateway] trace counter failed for {}: {err}", job.id);
@@ -1507,7 +1945,11 @@ pub async fn record_execution(db: &Db, openkb: &dyn OpenKb, job: &Job) {
         Err(err) => tracing::warn!("[gateway] trace memory write failed for {}: {err}", job.id),
     }
 
-    if !success && matches!(job.status.as_str(), "failed" | "timeout") {
+    let verification_failure = job
+        .error
+        .as_deref()
+        .is_some_and(|e| e.starts_with("verification_failed:"));
+    if !success && !verification_failure && matches!(job.status.as_str(), "failed" | "timeout") {
         let target = job
             .workspace
             .clone()
@@ -1569,6 +2011,36 @@ pub async fn update_review_outcome(
     if outcome.is_empty() {
         return Err("outcome must not be empty".into());
     }
+    let Some(existing) = state.db.get_review(id).map_err(|e| e.to_string())? else {
+        return Ok(None);
+    };
+    let promotion = match existing.label.as_deref() {
+        Some(label) => state.db.get_promotion(label).map_err(|e| e.to_string())?,
+        None => None,
+    };
+    if let Some(label) = existing.label.as_deref() {
+        if let Some(promotion) = promotion.as_ref() {
+            if existing.kind == promotion.kind && matches!(existing.kind.as_str(), "rule" | "skill")
+            {
+                state
+                    .openkb
+                    .memory_update_outcome(label, outcome)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if matches!(outcome, "refuted" | "expired") {
+                    state
+                        .openkb
+                        .memory_archive(label, true)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    if promotion.kind == "skill" {
+                        let slug = label.strip_prefix("SkillDraft_").unwrap_or(label);
+                        let _ = artifact::remove_skill_dir(&state.config.skills_dir(), slug);
+                    }
+                }
+            }
+        }
+    }
     let Some(review) = state
         .db
         .update_review_outcome(id, outcome, notes)
@@ -1577,20 +2049,18 @@ pub async fn update_review_outcome(
         return Ok(None);
     };
     if let Some(label) = review.label.as_deref() {
-        if let Some(promotion) = state.db.get_promotion(label).map_err(|e| e.to_string())? {
+        if let Some(promotion) = promotion {
             if review.kind == promotion.kind && matches!(review.kind.as_str(), "rule" | "skill") {
-                state
-                    .openkb
-                    .memory_update_outcome(label, outcome)
-                    .await
-                    .map_err(|e| e.to_string())?;
                 state
                     .db
                     .set_promotion_outcome(label, outcome)
                     .map_err(|e| e.to_string())?;
-            } else if review.kind == "contradiction"
-                && matches!(outcome, "confirmed" | "passed" | "resolved")
-            {
+                if let Err(err) = refresh_rules_file(state) {
+                    tracing::warn!("[improve] refresh rules file failed: {err}");
+                }
+            } else if review.kind == "contradiction" && outcome != "pending" {
+                // Any closed contradiction resets the baseline to avoid recreating
+                // the same pending review on the next improve cycle.
                 if promotion.kind == "rule" {
                     if let Ok(Some(c)) = state.db.counter("error_fingerprint", &promotion.key) {
                         let _ = state.db.upsert_baseline(label, c.failures, c.successes);
@@ -1743,4 +2213,3 @@ mod rule_quality_tests {
         assert!(sanitize_rule_error("Command failed: npm test -- --watch").is_some());
     }
 }
-

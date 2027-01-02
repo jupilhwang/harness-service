@@ -12,7 +12,11 @@ use harness_service::state::build_state;
 use harness_service::{scheduler, telegram};
 
 #[derive(Parser)]
-#[command(name = "harness-service", version, about = "Self-improvement harness and execution gateway")]
+#[command(
+    name = "harness-service",
+    version,
+    about = "Self-improvement harness and execution gateway"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Option<Command>,

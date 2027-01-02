@@ -253,7 +253,16 @@ impl Config {
             .unwrap_or_default();
         let workspace_roots = env_nonempty("HARNESS_WORKSPACE_ROOTS")
             .map(|v| v.split(':').map(PathBuf::from).collect())
-            .unwrap_or_else(|| vec![home_dir()]);
+            .unwrap_or_else(|| {
+                // Avoid defaulting to the entire home directory. Prefer the
+                // conventional ~/works roots; otherwise fail closed (empty).
+                let works = home.join("works");
+                if works.is_dir() {
+                    vec![works]
+                } else {
+                    Vec::new()
+                }
+            });
         let dotenv = dotenv_vars();
         let telegram_token =
             env_nonempty("HARNESS_TELEGRAM_TOKEN").or_else(|| dotenv_telegram_token(&dotenv));

@@ -272,3 +272,80 @@ Added after comparing PathGuided/modulator's rule, harness, and research surface
 - Harness `render_rule_components` sanitizes raw tool output (extracts text, picks a concise failure line, redacts absolute paths), rejects content/code/skill dumps, and always rebuilds the `AGENTS.md` auto-rules section on apply (including an empty placeholder when no high-confidence rules remain).
 - Scheduler now runs periodically within at most 60s after startup instead of waiting the full hour, and records `scheduler:last_run`.
 
+## Retrieval & self-improvement loop completeness audit (2027-01-02, implemented 2027-01-03)
+
+감사 대상: openkb 검색엔진, harness 컨텍스트 조립/정책/검증/실행 피드백 루프. 코드 정적 감사 + live 상태(`/health`, `openkb doctor`: 12,981 docs, embedding/rerank/query expansion reachable, memory 689 active / 788 total, 만료 검증 4건).
+
+### 결론
+
+- openkb는 하이브리드 검색(FTS5+BM25+벡터+RRF+rerank+query expansion), memory dedup/consolidation/graph가 이미 동작하는 견고한 코어이나, 신선도·rerank 탈락·semantic 폴백에서 실사용 누락 위험이 있다.
+- harness는 recall packet/상한/캐시/그래프 확장, rule pack/수명주기/격리 검증/mining/trials를 갖췄지만, **실행 경로에 강제로 연결되지 않은 조각이 많다**: recall이 질의를 모르고 executor에 주입되지 않으며, rule/hook/per-tool 정책이 실제 툴 호출을 통제하지 않고, 자동 검증은 사용 여부 없이 "실패 증가 없음"만으로 confirm한다.
+
+### P0 — 누락·오작동 직결 (먼저 수정)
+
+1. openkb rerank가 top-20 밖/부분 응답 결과를 삭제하는 문제(`hybrid.rs` apply_rerank drain/filter) — 후보 전체 유지 또는 재랭크 구간 splice, >20/부분 응답 회귀 테스트.
+2. 인덱스 신선도 — search-root `FileWatcher` 미연결, VFS는 mtime(초)만 비교 — watcher 연결 또는 주기적 mtime+size/hash 증분 reindex, 같은 초 수정 테스트.
+3. `before_task` recall을 gateway executor 프롬프트에 실제 주입(현재 job 로그만) + 주입 여부/사용 관측 기록.
+4. per-tool 정책을 실행 경계에 연결 — ACP `session/request_permission`이 `policy` allow/ask/deny를 따르게 하고 기본 auto-allow 제거(ask는 승인 대기/Telegram 경유), 툴 호출 단위 테스트.
+5. refuted rule/skill이 파일에 계속 반영되는 문제 — AGENTS.md auto-rules는 active/confirmed만 렌더, refuted skill은 로드 차단/제거. marker 문자열 이스케이프도 함께.
+
+### P1 — 검색·컨텍스트·검증 품질
+
+6. query-aware recall: `/v1/recall`(및 MCP/plugin)에 `query` 추가, openkb 하이브리드 검색으로 블록 관련도 랭킹. recall 캐시는 openkb 부분만(또는 이벤트 무효화), live `context`/`packet`은 항상 재계산.
+7. 프로젝트 스코프 안정화 — basename/substring 대신 명시적 project id(저장 태그/메타데이터), project 지정 시 전역 블록 유지 정책 명시. graph traverse에도 archived/project 필터.
+8. openkb semantic 부분 벡터 허용(전 블록 벡터 없어도 lexical+가용 벡터로), 임베딩 차원 불일치 health 경고, FTS5 쿼리 이스케이프, 장문 문서 chunk 임베딩(4000-byte 절단 해소).
+9. recall 예산에 links/context/packet 포함, 링크 확장은 사전순이 아닌 관련도/업데이트 기준.
+10. 격리 검증 신뢰성 — reviewer 기본 executor 분리(또는 명시 요구), 엄격한 verdict 파싱(단독 VERDICT 라인), timeout 일관성, 검증 실패가 error rule로 승격되지 않게 분리.
+11. 자동 검증 기준 강화 — 사용/배달 관측 기반 confirm, 미관측 rule은 confirm 대신 expire/drop, contradiction 재생성 루프 수정.
+
+### P2 — 루프 자동화·운영
+
+12. mining·trials를 scheduler와 job 경로에 연결(변형 할당·자동 지표 기록), 규칙 수명주기/훅을 실제 세션 훅에서 호출.
+13. scheduler가 `auto_improve=false`를 존중하고 `scheduler_interval_secs=0`이 유지보수(만료·purge·resume)까지 끄지 않게 분리.
+14. skill revocation을 로드 시점에 강제, `/v1/skills` 기본 필터, skill frontmatter만이 아니라 Preconditions/Fallback/Escalation 검증.
+15. rule pack trust 서명/소유자 검증, recall project 정규화, workspace 기본 allowlist `$HOME` 축소 검토, `/health`·`/dashboard` 인증 검토.
+
+### 검증 기준
+
+- 각 항목에 회귀 테스트(특히 위 P0: rerank>20, same-second VFS, before_task 주입, ACP deny/ask, refuted rule 미배포).
+- `cargo test`(harness + openkb), `cargo build --release`, adapter 테스트 통과, live `/v1/recall`·`/mcp`·openkb `doctor` 재확인.
+
+### 구현 결과 (2027-01-03)
+
+브랜치: harness-service `feat/retrieval-loop-completeness`, openkb `feat/retrieval-completeness` (둘 다 커밋/푸시 없음).
+검증: harness `cargo test` 전 스위트 통과(lib 114 + integration), openkb `cargo test` 692 passed/1 ignored, adapter `node --test` 7 passed, `cargo build --release` 통과.
+
+- P0-1~5, P1-6~11, P2-12~15 모두 구현. 주요 동작:
+  - openkb: rerank 후보 보존, FileWatcher 증분 동기화 + VFS content hash, `recall_with_query`/CLI `--query`, graph archived/project 필터(`--project`), 부분 벡터/차원 진단/FTS5 escaping/장문 chunk 임베딩.
+  - harness: recall `query` + openkb 부분만 TTL 캐시(라이브 state는 매번 재계산), gateway `before_task` recall·rules 템플릿 주입과 전달/사용 관측, ACP permission 경계 per-tool 정책, refuted/expired rule·skill 미배포/제거 및 marker escape, 사용 관측 기반 auto-verify와 contradiction 루프 수정, 독립 reviewer·엄격 verdict·rollback·timeout 통일·검증실패 error rule 제외, scheduler `auto_improve` 존중/`interval=0` 유지보수 유지/mining·trial 기록, skills 필터/검증, rulepack digest 재검증, workspace 기본 allowlist 축소, `/dashboard` 인증·상수시간 토큰 비교.
+- 편차/남은 한계:
+  - ACP 실행 중 `ask`는 대화형 승인 UI가 없어 job이 사전 승인(`approved=true`)되지 않았으면 해당 tool 요청을 취소한다(명시적 `acp_permission=allow` 또는 allow 정책이 있으면 허용).
+  - openkb watcher는 변경 감지 시 search-root 전체 incremental sync를 수행하므로 대형 트리에서 잦은 쓰기 시 비용이 있다.
+  - harness graph link traverse는 명시적 project 또는 각 recalled 블록의 project로 스코프를 전달하고(전역 블록 포함), link에 relation을 포함하며 중복/자기 링크를 제거한다. `harness_traverse` MCP는 `project` 인자와 depth 1..8을 지원한다. openkb CLI의 `memory traverse --json`도 relation을 반환한다.
+  - vault 문서 매칭은 여전히 project 부분문자열(`LIKE`) 기반이며, 실제 세션 훅 플러그인(`session-recall`)은 `/v1/hooks`를 직접 호출하지 않는다.
+  - openkb/harness 실행 중 daemon은 재빌드/재시작 전까지 구 바이너리를 사용한다.
+
+### 연결성 감사 (2027-01-03)
+
+전체 P0/P1/P2 변경을 호출 경로 단위로 추적한 결과, 아래 두 단절을 추가로 수정했다.
+
+- `/v1/recall`·MCP·OpenCode `session-recall` 경로가 recall 전달/사용을 기록하지 않아 해당 경로로 배달된 rule/skill이 auto-verify에서 `expired`가 되던 문제: recall 요청에 `session_id`를 추가하고, `session:{id}` 단위로 배달 라벨을 병합·중복 제거해 기록하며 `session-end`에서 성공/실패 사용량을 반영한다. 플러그인은 `sessionID`와 task query를 전달하고 `session_start`→`before_task` 순차 호출로 병합 경합을 피한다.
+- scheduler가 `sync-claude-skills`로 심링크를 갱신하기 전에 `quarantine_invalid`를 실행하도록 순서를 바꿔, 철회/무효 스킬이 다음 주기까지 재노출되지 않게 했다.
+- 미사용 `promotion_usage_delivered` 제거. adapter 테스트 8개, harness 전체 테스트 통과(lib 115 + integration), `git diff --check` clean.
+
+### 남은 과제 후속 (2027-01-03)
+
+- OpenCode plugin을 `/v1/hooks`에 연결했다: `session-recall`은 `start` 규칙 렌더를 recall과 함께 주입하고, `session-self-improve`의 `session-rule-tool` 훅이 `tool_call` 평가의 `refuse` 시 도구를 차단한다. adapter 미등록(404) 시 기존 동작으로 폴백하며 TS `HarnessServiceClient.hooks()`와 테스트를 추가했다.
+- trials는 `options.trial_id`만 지정해도 실행 중 실험이 least-sampled variant를 자동 배정하고 실험 model을 기본 적용하며, 완료 job이 run을 자동 기록한다. 비-running 실험/미등록 variant는 400으로 거부한다.
+- vault 문서 recall은 substring 대신 경로 세그먼트 경계 매칭으로 바꿔 `app` 프로젝트가 `myapp` 문서를 잡지 않는다.
+- openkb watcher 대형 트리 비용은 코드 변경 대신 운영 한계로 유지(debounce 후 incremental sync, search-root 축소 권장).
+- 검증: harness `cargo test` 전 스위트 통과(lib 116 + integration, trial 자동 배정 e2e 포함), `cargo build --release`, adapter `node --test` 9 passed, plugin TS `bun build` 확인.
+
+### Claude Code / Codex hook 통합 (2027-01-03)
+
+- `integrations/hooks/harness_hook.py`가 양쪽 클라이언트의 lifecycle hook JSON을 harness `/v1/events`, `/v1/recall`, `/v1/hooks`로 변환한다. 설정 파일별 별도 로직 없이 CLI 인자(`claude|codex`, 이벤트)만 다르다.
+- `pre_tool_use`는 tool 입력을 500자로 잘라 `tool_call` 규칙을 평가하고 `refuse`면 공통 deny 응답을 낸다. `user_prompt_submit`은 세션 시작 이벤트를 1회만 보내고 `before_task` recall을 task query/session_id로 요청한다.
+- `post_tool_use`/`session_end`는 도구 성공·실패와 세션 비용/도구 목록을 기록해 recall 전달 라벨의 사용 성공/실패가 auto-verify에 반영되게 한다.
+- recall 컨텍스트 주입은 기존 OpenCode와 같은 `HARNESS_RECALL_INJECT=1` opt-in이며, 주입이 꺼져 있으면 이벤트/규칙 차단만 동작하고 recall 호출은 하지 않는다.
+- 한계: 앱 내부 E2E와 Codex 버전 업 시 trust hash 재생성은 운영 확인이 필요하다. 서비스가 꺼져 있으면 hook은 fail-open으로 아무것도 하지 않는다.
+

@@ -85,7 +85,11 @@ async fn cli_status_improve_and_review() {
         .output()
         .await
         .unwrap();
-    assert!(status.status.success(), "{}", String::from_utf8_lossy(&status.stderr));
+    assert!(
+        status.status.success(),
+        "{}",
+        String::from_utf8_lossy(&status.stderr)
+    );
     let stdout = String::from_utf8_lossy(&status.stdout);
     assert!(stdout.contains("\"service\": \"ok\""), "{stdout}");
     assert!(stdout.contains("\"pending_rules\": 1"), "{stdout}");
@@ -97,7 +101,11 @@ async fn cli_status_improve_and_review() {
         .output()
         .await
         .unwrap();
-    assert!(improve.status.success(), "{}", String::from_utf8_lossy(&improve.stderr));
+    assert!(
+        improve.status.success(),
+        "{}",
+        String::from_utf8_lossy(&improve.stderr)
+    );
     assert!(String::from_utf8_lossy(&improve.stdout).contains("\"written\": true"));
 
     let review = tokio::process::Command::new(bin)

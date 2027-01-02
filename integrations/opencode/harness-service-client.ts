@@ -341,14 +341,43 @@ export class HarnessServiceClient {
   async recall(
     trigger: "session_start" | "before_task" | "before_delegate" | "on_failure",
     project?: string,
+    taskQuery?: string,
+    sessionId?: string,
   ) {
     const query = new URLSearchParams({ trigger });
     if (project) query.set("project", project);
+    if (taskQuery) query.set("query", taskQuery);
+    if (sessionId) query.set("session_id", sessionId);
     const resp = await this.fetchImpl(`${this.baseUrl}/v1/recall?${query.toString()}`, {
       headers: this.headers(),
       signal: AbortSignal.timeout(10000),
     });
     if (!resp.ok) throw new Error(`recall failed: ${resp.status}`);
+    return resp.json();
+  }
+
+  async hooks(
+    adapterId: string,
+    input: {
+      event: "start" | "tool_call" | "tool_result" | "finish";
+      role?: string;
+      tool?: string;
+      action?: string;
+      facts?: Record<string, boolean>;
+    },
+    mode?: "silent" | "active",
+    outcome?: string,
+  ): Promise<unknown> {
+    const body: Record<string, unknown> = { adapter_id: adapterId, ...input };
+    if (mode) body.mode = mode;
+    if (outcome) body.outcome = outcome;
+    const resp = await this.fetchImpl(`${this.baseUrl}/v1/hooks`, {
+      method: "POST",
+      headers: this.headers(),
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(10000),
+    });
+    if (!resp.ok) throw new Error(`hooks failed: ${resp.status}`);
     return resp.json();
   }
 

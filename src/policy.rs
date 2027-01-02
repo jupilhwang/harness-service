@@ -62,9 +62,19 @@ impl ApprovalPolicy {
     }
 
     pub fn evaluate(&self, executor: &str, options: &Value) -> PolicyDecision {
+        self.evaluate_with_default(executor, options, PolicyDecision::Allow)
+    }
+
+    pub fn evaluate_with_default(
+        &self,
+        executor: &str,
+        options: &Value,
+        default: PolicyDecision,
+    ) -> PolicyDecision {
         let tool = options.get("tool").and_then(Value::as_str).unwrap_or("");
         let action = options.get("action").and_then(Value::as_str).unwrap_or("");
-        let mut decision = PolicyDecision::Allow;
+        let mut decision = default;
+        let mut matched = false;
         for rule in &self.rules {
             if !pattern_matches(rule.executor.as_deref(), executor)
                 || !pattern_matches(rule.tool.as_deref(), tool)
@@ -72,8 +82,9 @@ impl ApprovalPolicy {
             {
                 continue;
             }
-            if rule.decision.strictness() > decision.strictness() {
+            if !matched || rule.decision.strictness() > decision.strictness() {
                 decision = rule.decision;
+                matched = true;
             }
         }
         decision
@@ -120,6 +131,29 @@ mod tests {
         assert_eq!(
             policy.evaluate("llm", &json!({"tool":"bash"})),
             PolicyDecision::Allow
+        );
+    }
+
+    #[test]
+    fn explicit_allow_overrides_ask_default_and_unmatched_stays_default() {
+        let policy = ApprovalPolicy::from_json(
+            r#"[{"executor":"opencode","tool":"read*","decision":"allow"}]"#,
+        );
+        assert_eq!(
+            policy.evaluate_with_default(
+                "opencode",
+                &json!({"tool":"read_file","action":"src/main.rs"}),
+                PolicyDecision::Ask
+            ),
+            PolicyDecision::Allow
+        );
+        assert_eq!(
+            policy.evaluate_with_default(
+                "opencode",
+                &json!({"tool":"bash","action":"rm -rf"}),
+                PolicyDecision::Ask
+            ),
+            PolicyDecision::Ask
         );
     }
 }

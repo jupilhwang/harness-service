@@ -240,9 +240,7 @@ pub fn lint(config: &Config, db: &Db) -> VaultLint {
         if let Ok(mut stmt) = conn.prepare(
             "SELECT label, tags FROM memory_blocks WHERE archived = 0 ORDER BY label LIMIT 2100",
         ) {
-            let rows = stmt.query_map([], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            });
+            let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)));
             if let Ok(rows) = rows {
                 for (label, tags_raw) in rows.flatten() {
                     let tags: Vec<String> = serde_json::from_str(&tags_raw).unwrap_or_default();
@@ -250,8 +248,7 @@ pub fn lint(config: &Config, db: &Db) -> VaultLint {
                         if !tag_allowed(&tag, &config.vault_tag_schema)
                             && out.tag_violations.len() < 100
                         {
-                            out.tag_violations
-                                .push(json!({"label": label, "tag": tag}));
+                            out.tag_violations.push(json!({"label": label, "tag": tag}));
                         }
                     }
                 }
@@ -272,27 +269,33 @@ pub fn lint(config: &Config, db: &Db) -> VaultLint {
             &mut out.issues,
         );
         match conn.prepare("SELECT relation, COUNT(*) FROM memory_edges GROUP BY relation") {
-            Ok(mut stmt) => match stmt.query_map([], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
-            }) {
-                Ok(rows) => {
-                    for row in rows {
-                        match row {
-                            Ok((rel, n)) => *relations.entry(rel).or_insert(0) += n as usize,
-                            Err(err) => out.issues.push(format!("memory relation rows failed: {err}")),
+            Ok(mut stmt) => {
+                match stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))) {
+                    Ok(rows) => {
+                        for row in rows {
+                            match row {
+                                Ok((rel, n)) => *relations.entry(rel).or_insert(0) += n as usize,
+                                Err(err) => out
+                                    .issues
+                                    .push(format!("memory relation rows failed: {err}")),
+                            }
                         }
                     }
+                    Err(err) => out
+                        .issues
+                        .push(format!("memory relation query failed: {err}")),
                 }
-                Err(err) => out.issues.push(format!("memory relation query failed: {err}")),
-            },
-            Err(err) => out.issues.push(format!("memory relation prepare failed: {err}")),
+            }
+            Err(err) => out
+                .issues
+                .push(format!("memory relation prepare failed: {err}")),
         }
     }
     if table_exists(&conn, "doc_edges") {
         match conn.prepare("SELECT relation, COUNT(*) FROM doc_edges GROUP BY relation") {
-            Ok(mut stmt) => match stmt.query_map([], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
-            }) {
+            Ok(mut stmt) => match stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
+            {
                 Ok(rows) => {
                     for row in rows {
                         match row {
@@ -303,7 +306,9 @@ pub fn lint(config: &Config, db: &Db) -> VaultLint {
                 }
                 Err(err) => out.issues.push(format!("doc relation query failed: {err}")),
             },
-            Err(err) => out.issues.push(format!("doc relation prepare failed: {err}")),
+            Err(err) => out
+                .issues
+                .push(format!("doc relation prepare failed: {err}")),
         }
     }
     let mut rels: Vec<_> = relations.into_iter().collect();
@@ -321,7 +326,8 @@ pub fn lint(config: &Config, db: &Db) -> VaultLint {
         ));
     }
     if out.orphan_docs > 0 {
-        out.issues.push(format!("{} orphan document(s)", out.orphan_docs));
+        out.issues
+            .push(format!("{} orphan document(s)", out.orphan_docs));
     }
     if out.duplicate_titles > 0 {
         out.issues.push(format!(
@@ -399,9 +405,7 @@ pub async fn run_lint(state: &AppState) -> Result<VaultLint, String> {
         .db
         .kv_set("vault_lint:last_run", &lint.generated_at)
         .map_err(|e| format!("vault lint timestamp persist failed: {e}"))?;
-    if let (Some(tg), Some(chat_id)) =
-        (state.telegram.as_ref(), state.config.telegram_chat_id)
-    {
+    if let (Some(tg), Some(chat_id)) = (state.telegram.as_ref(), state.config.telegram_chat_id) {
         if let Err(err) = tg.send_message(chat_id, &lint_summary(&lint)).await {
             tracing::warn!("[vault-lint] telegram send failed: {err}");
         }
@@ -487,7 +491,9 @@ pub async fn maybe_refresh_upnote(state: &AppState) {
     let _ = state
         .db
         .kv_set("upnote_refresh:last_at", &Utc::now().to_rfc3339());
-    let _ = state.db.kv_set("upnote_refresh:last_epoch", &now.to_string());
+    let _ = state
+        .db
+        .kv_set("upnote_refresh:last_epoch", &now.to_string());
     if let Err(err) = result {
         tracing::warn!("[scheduler] upnote/openkb refresh failed: {err}");
     }
@@ -525,52 +531,82 @@ pub fn recall_documents(config: &Config, project: Option<&str>) -> Vec<Value> {
         return Vec::new();
     }
     let mut out = Vec::new();
-    let (sql, params): (&str, Vec<String>) = match project.map(str::trim).filter(|p| !p.is_empty()) {
+    // Match a whole path segment (or multi-segment prefix such as `p/a` in
+    // `/p/a.md`) rather than substring so project `app` does not match `myapp`.
+    let (sql, params): (String, Vec<String>) = match project
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+    {
         Some(p) => {
-            let escaped = p
-                .to_lowercase()
-                .replace('\\', "\\\\")
-                .replace('%', "\\%")
-                .replace('_', "\\_");
-            (
-                "SELECT doc_id, title, path, updated_at FROM doc_nodes
-                 WHERE LOWER(path) LIKE ?1 ESCAPE '\\' OR LOWER(title) LIKE ?1 ESCAPE '\\'
-                    OR LOWER(title) = ?2
-                 ORDER BY updated_at DESC LIMIT 8",
-                vec![format!("%{escaped}%"), p.to_lowercase()],
-            )
+            let lower = p.to_lowercase().trim_matches('/').replace('\\', "/");
+            if lower.is_empty() {
+                (
+                    "SELECT doc_id, title, path, updated_at FROM doc_nodes
+                     ORDER BY updated_at DESC LIMIT 8"
+                        .to_string(),
+                    vec![],
+                )
+            } else {
+                let escaped = lower
+                    .replace('\\', "\\\\")
+                    .replace('%', "\\%")
+                    .replace('_', "\\_");
+                let mut clauses = vec![
+                    "LOWER(REPLACE(path, '\\', '/')) = ?1".to_string(),
+                    "LOWER(REPLACE(path, '\\', '/')) LIKE ?2 ESCAPE '\\'".to_string(),
+                    "LOWER(REPLACE(path, '\\', '/')) LIKE ?3 ESCAPE '\\'".to_string(),
+                    "LOWER(REPLACE(path, '\\', '/')) LIKE ?4 ESCAPE '\\'".to_string(),
+                    "LOWER(title) = ?1".to_string(),
+                    "LOWER(title) LIKE ?2 ESCAPE '\\'".to_string(),
+                ];
+                let mut params = vec![
+                    lower.clone(),
+                    format!("{escaped}/%"),
+                    format!("%/{escaped}"),
+                    format!("%/{escaped}/%"),
+                ];
+                if lower.contains('/') {
+                    clauses.push("LOWER(REPLACE(path, '\\', '/')) LIKE ?5 ESCAPE '\\'".to_string());
+                    params.push(format!("%/{escaped}.%"));
+                }
+                (
+                    format!(
+                        "SELECT doc_id, title, path, updated_at FROM doc_nodes
+                         WHERE {} ORDER BY updated_at DESC LIMIT 8",
+                        clauses.join(" OR ")
+                    ),
+                    params,
+                )
+            }
         }
         None => (
             "SELECT doc_id, title, path, updated_at FROM doc_nodes
-             ORDER BY updated_at DESC LIMIT 8",
+             ORDER BY updated_at DESC LIMIT 8"
+                .to_string(),
             vec![],
         ),
     };
-    let mut stmt = match conn.prepare(sql) {
+    let mut stmt = match conn.prepare(&sql) {
         Ok(s) => s,
         Err(_) => return Vec::new(),
     };
+    let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<(String, String, String, String)> {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+        ))
+    };
     let docs: Vec<(String, String, String, String)> = if params.is_empty() {
-        match stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-            ))
-        }) {
+        match stmt.query_map([], map_row) {
             Ok(rows) => rows.filter_map(|r| r.ok()).collect(),
             Err(_) => return out,
         }
     } else {
-        match stmt.query_map([&params[0], &params[1]], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-            ))
-        }) {
+        let refs: Vec<&dyn rusqlite::ToSql> =
+            params.iter().map(|p| p as &dyn rusqlite::ToSql).collect();
+        match stmt.query_map(refs.as_slice(), map_row) {
             Ok(rows) => rows.filter_map(|r| r.ok()).collect(),
             Err(_) => return out,
         }
@@ -626,11 +662,7 @@ pub async fn analyze_vault(state: &AppState) -> Result<Value, String> {
         requester: Some("vault".into()),
         options: json!({}),
     };
-    let job = state
-        .gateway
-        .submit(req)
-        .await
-        .map_err(|(_, msg)| msg)?;
+    let job = state.gateway.submit(req).await.map_err(|(_, msg)| msg)?;
     Ok(json!({ "lint": lint, "job": job }))
 }
 
@@ -687,8 +719,7 @@ pub fn approve_note_draft(state: &AppState, id: i64) -> Result<NoteDraft, String
     let slug = slugify(&draft.title);
     let path = dir.join(format!("{slug}-{id}.md"));
     let tags_json = serde_json::to_string(&draft.tags).unwrap_or_else(|_| "[]".into());
-    let related_json =
-        serde_json::to_string(&draft.related_to).unwrap_or_else(|_| "[]".into());
+    let related_json = serde_json::to_string(&draft.related_to).unwrap_or_else(|_| "[]".into());
     let safe_title = serde_json::to_string(&draft.title).map_err(|e| e.to_string())?;
     let body = format!(
         "---\ntitle: {safe_title}\ntags: {tags_json}\nrelated_to: {related_json}\ncreated_at: {}\nsource: harness-service\n---\n\n{}\n",
@@ -704,10 +735,12 @@ pub fn approve_note_draft(state: &AppState, id: i64) -> Result<NoteDraft, String
         file.write_all(body.as_bytes())
             .map_err(|e| format!("note write failed: {e}"))?;
     }
-    match state
-        .db
-        .transition_note_draft_status(id, "pending", "approved", Some(&path.to_string_lossy()))
-    {
+    match state.db.transition_note_draft_status(
+        id,
+        "pending",
+        "approved",
+        Some(&path.to_string_lossy()),
+    ) {
         Ok(Some(done)) => Ok(done),
         Ok(None) => {
             let _ = std::fs::remove_file(&path);
@@ -731,9 +764,9 @@ pub fn reject_note_draft(state: &AppState, id: i64) -> Result<NoteDraft, String>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
     use crate::config::Config;
     use crate::db::Db;
+    use std::sync::Arc;
     use tempfile::TempDir;
 
     fn test_config(dir: &Path) -> Config {
@@ -772,7 +805,11 @@ mod tests {
             upnote_refresh_interval_secs: 0,
             note_writeback_dir: dir.join("notes"),
             vault_tag_schema: vec!["project/*".into(), "auto-rule".into()],
-            vault_relation_schema: vec!["mentions".into(), "links_to".into(), "pending_reference".into()],
+            vault_relation_schema: vec![
+                "mentions".into(),
+                "links_to".into(),
+                "pending_reference".into(),
+            ],
 
             features: crate::config::FeatureConfig::for_dir(dir),
         }
@@ -792,22 +829,31 @@ mod tests {
              INSERT INTO doc_nodes VALUES ('d1','/p/a.md','a.md','prose','2026-01-01');
              INSERT INTO doc_nodes VALUES ('d2','/p/dup.md','dup.md','prose','2026-01-01');
              INSERT INTO doc_nodes VALUES ('d3','/q/dup.md','dup.md','prose','2026-01-01');
+             INSERT INTO doc_nodes VALUES ('d4','/myapp/a.md','a.md','prose','2026-01-02');
+             INSERT INTO doc_nodes VALUES ('d5','/app/index.md','app','prose','2026-01-03');
              INSERT INTO doc_edges VALUES ('d1','missing','pending_reference','2026-01-01');
              INSERT INTO memory_blocks VALUES ('m1','x','[\"bad-tag\"]',0,'2020-01-01','pending');
              INSERT INTO memory_edges VALUES ('m1','m2','weird_relation','2026-01-01');",
         )
         .unwrap();
         let lint = lint(&cfg, &db);
-        assert_eq!(lint.doc_nodes, 3);
+        assert_eq!(lint.doc_nodes, 5);
         assert_eq!(lint.pending_reference_count, 1);
-        assert_eq!(lint.orphan_docs, 2);
-        assert_eq!(lint.duplicate_titles, 1);
+        assert_eq!(lint.orphan_docs, 4);
+        assert_eq!(lint.duplicate_titles, 2);
         assert_eq!(lint.expired_verify_by, 1);
         assert_eq!(lint.tag_violations.len(), 1);
         assert_eq!(lint.relation_violations.len(), 1);
         let docs = recall_documents(&cfg, Some("p/a"));
         assert_eq!(docs.len(), 1);
         assert_eq!(docs[0]["links"][0]["relation"], "pending_reference");
+        let app_docs = recall_documents(&cfg, Some("app"));
+        assert_eq!(app_docs.len(), 1);
+        assert_eq!(app_docs[0]["id"], "d5");
+        assert!(recall_documents(&cfg, Some("myap")).is_empty());
+        let nested = recall_documents(&cfg, Some("myapp"));
+        assert_eq!(nested.len(), 1);
+        assert_eq!(nested[0]["id"], "d4");
     }
 
     #[test]
@@ -843,13 +889,6 @@ mod tests {
         let body = std::fs::read_to_string(path).unwrap();
         assert!(body.contains("title: \"Weekly Review\""));
         assert!(body.contains("Body text"));
-        assert!(create_note_draft(
-            &state,
-            "Bad",
-            "Body",
-            &["not-allowed".into()],
-            &[]
-        )
-        .is_err());
+        assert!(create_note_draft(&state, "Bad", "Body", &["not-allowed".into()], &[]).is_err());
     }
 }

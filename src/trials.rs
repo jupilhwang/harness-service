@@ -146,6 +146,38 @@ pub fn list(db: &Db) -> Vec<Experiment> {
     items
 }
 
+/// Pick the least-sampled variant (ties follow registration order) unless the
+/// caller requested a specific variant. Rejects non-running experiments.
+pub fn assign_variant(
+    db: &Db,
+    id: u64,
+    requested: Option<&str>,
+) -> Result<(String, Option<String>), String> {
+    let experiment = get(db, id).ok_or_else(|| format!("experiment {id} not found"))?;
+    if experiment.status != "running" {
+        return Err(format!(
+            "experiment {id} is not running (status={})",
+            experiment.status
+        ));
+    }
+    if let Some(variant) = requested.map(str::trim).filter(|v| !v.is_empty()) {
+        if !experiment.variants.iter().any(|v| v == variant) {
+            return Err(format!(
+                "variant '{}' is not registered (expected {:?})",
+                variant, experiment.variants
+            ));
+        }
+        return Ok((variant.to_string(), experiment.model));
+    }
+    let variant = experiment
+        .variants
+        .iter()
+        .min_by_key(|v| experiment.runs.iter().filter(|r| &r.variant == *v).count())
+        .cloned()
+        .ok_or_else(|| format!("experiment {id} has no variants"))?;
+    Ok((variant, experiment.model))
+}
+
 pub fn add_run(db: &Db, id: u64, run: ExperimentRun) -> Result<Experiment, String> {
     let mut experiment = get(db, id).ok_or_else(|| format!("experiment {id} not found"))?;
     if !experiment.variants.iter().any(|v| v == &run.variant) {
@@ -347,5 +379,53 @@ mod tests {
         assert_eq!(report.variants.len(), 2);
         assert_eq!(report.holdout.len(), 1);
         assert!(report.comparisons[0].score_delta > 0.5);
+    }
+
+    #[test]
+    fn assign_variant_balances_runs_and_rejects_non_running() {
+        let db = Db::open_in_memory().unwrap();
+        let exp = create(
+            &db,
+            "auto assign".into(),
+            "".into(),
+            vec!["baseline".into(), "variant".into()],
+            Some("model-a".into()),
+            None,
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            assign_variant(&db, exp.id, None).unwrap(),
+            ("baseline".into(), Some("model-a".into()))
+        );
+        add_run(
+            &db,
+            exp.id,
+            ExperimentRun {
+                variant: "baseline".into(),
+                model: None,
+                holdout: false,
+                success: true,
+                score: Some(1.0),
+                tokens: None,
+                cost_usd: None,
+                latency_ms: None,
+                notes: None,
+                created_at: now_rfc3339(),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            assign_variant(&db, exp.id, None).unwrap().0,
+            "variant".to_string()
+        );
+        assert_eq!(
+            assign_variant(&db, exp.id, Some("baseline")).unwrap().0,
+            "baseline".to_string()
+        );
+        assert!(assign_variant(&db, exp.id, Some("unknown")).is_err());
+        set_status(&db, exp.id, "completed").unwrap();
+        assert!(assign_variant(&db, exp.id, None).is_err());
     }
 }

@@ -130,3 +130,53 @@
 - [x] Scheduler startup first-run delay and last_run metric
 - [x] Full test run / deployment
 
+
+## 2027-01-02/03 — Retrieval & self-improvement loop completeness (P0/P1/P2)
+
+- baseline_revision: harness `ca023b5` (branch `feat/retrieval-loop-completeness`), openkb `ebede03` (branch `feat/retrieval-completeness`); 기존 미커밋 변경(`docs/lessons.md`, openkb `.DS_Store`) 보존, 커밋/푸시 없음.
+- [x] openkb P0: rerank top-20 밖/부분 응답 후보 보존, FileWatcher 증분 동기화 + VFS content hash(same-second edit 감지)
+- [x] openkb P1: query-aware memory recall(`--query`), graph archived/project 필터, 부분 semantic 벡터, embedding 차원 doctor/health 진단, FTS5 escaping, 장문 문서 chunk 임베딩
+- [x] harness P0: `before_task` recall 주입 + 전달/사용 관측, ACP per-tool 정책(기본 auto-allow 제거), refuted/expired rule·skill 미배포 및 제거, marker escape
+- [x] harness P1: query-aware recall + openkb 부분 TTL 캐시(라이브 context/packet 매번 재계산), link/context/packet 예산, link 관련도 순서, 사용 기반 auto-verify/expiry, contradiction 루프 수정, 독립 reviewer/엄격 verdict/timeout/rollback/검증실패 분리
+- [x] harness P2: scheduler `auto_improve` 존중 + `interval=0` 유지보수, mining/trials 연결, skills revocation/검증 필터, rulepack digest 재검증, workspace 기본 allowlist 축소, `/dashboard` 인증/상수시간 토큰 비교
+- 검증: harness `cargo test` 전 스위트 통과(lib 114 + integration), `cargo build --release` 통과, adapter `node --test` 7 passed; openkb `cargo test` 692 passed / 0 failed / 1 ignored.
+- 남은 한계: ACP mid-run `ask`는 사전 승인 없는 job에서 tool 취소(fail-closed), graph link traverse의 project 전달 미연결, vault 문서 project 부분문자열 매칭, openkb watcher 대형 트리 비용, 실행 중 daemon 재시작 전 구 바이너리 사용.
+
+## 2027-01-03 — Harness graph 개선
+
+- [x] openkb `memory traverse --json`이 edge `relation`을 반환(`traverse_detailed_with_project`, 기존 API 유지)
+- [x] harness recall graph expansion이 project 스코프(명시 project 우선, 없으면 recalled 블록 project)와 전역 블록 정책을 적용
+- [x] recall `links`에 relation 포함, 중복/자기 링크 제거, source별 상한 유지
+- [x] `harness_traverse` MCP에 `project` 인자, relation trim, depth 1..8 제한, `count` 응답 추가
+- [x] MemoryOpenKb scoped traversal이 project/archived 필터와 relation을 반영
+- 검증: harness `cargo test` 전체 통과(lib 115 + integration), openkb `cargo test` 692 passed / 1 ignored.
+
+## 2027-01-03 — 전체 연결성 감사 및 세션 recall 귀속
+
+- [x] `/v1/recall`·MCP·OpenCode plugin `session_id`/query 전달, `session:{id}` 배달 라벨 병합·중복 제거, `session-end` 사용 성공/실패 반영
+- [x] `session-recall` 플러그인이 `session_start`→`before_task` 순차 호출, task query와 sessionID 전달(외부 플러그인 동기화)
+- [x] scheduler에서 `quarantine_invalid`를 `sync_claude_skills`보다 먼저 실행
+- [x] 미사용 `promotion_usage_delivered` 제거, 회귀 테스트 추가
+- 검증: harness `cargo test` 전 스위트 통과(lib 115 + integration), adapter `node --test` 8 passed, `git diff --check` clean.
+- 남은 한계: 실제 세션 훅 플러그인은 아직 `/v1/hooks`를 직접 호출하지 않음, trials 변형 할당은 job 옵션 수동 지정, vault project 부분문자열 매칭, openkb watcher 전체 sync 비용, 실행 중 daemon 재시작 필요.
+
+## 2027-01-03 — 남은 연결성 과제 후속
+
+- [x] OpenCode plugin `/v1/hooks` 연결: `session-recall` start 규칙 주입 + `session-rule-tool`의 `tool_call` refuse 차단, TS 클라이언트 `hooks()` 및 테스트, 미등록 adapter 404 폴백·runbook 등록 절차
+- [x] trials 자동 variant 배정: `options.trial_id`만으로 least-sampled variant·실험 model 자동 채움, 비-running/미등록 variant 거부, API e2e에서 자동 run 기록 확인
+- [x] vault `recall_documents` 프로젝트 경계 매칭(부분문자열 오매칭 제거)과 회귀 테스트
+- [x] openkb watcher 비용은 운영 한계로 문서화(변경 감지 시 debounce 후 incremental sync, search-root 축소 권장)
+- [x] runbook의 구 workspace/ACP 설명 최신화
+- 검증: harness `cargo test` 전 스위트 통과(lib 116 + integration), `cargo build --release` 통과, adapter `node --test` 9 passed, plugin 3개 파일 `bun build` transpile 통과, `git diff --check` clean.
+
+## 2027-01-03 — Claude Code / Codex hook 통합
+
+- [x] `integrations/hooks/harness_hook.py` stdlib 어댑터 추가: Claude/Codex의 `session_start`·`user_prompt_submit`·`pre_tool_use`·`post_tool_use`·`session_end` 처리
+- [x] 세션 시작 이벤트 1회 전송, recall(`session_id`/task query 포함)로 전달·사용 귀속, `HARNESS_RECALL_INJECT=1`일 때만 컨텍스트 주입
+- [x] `pre_tool_use`에서 `/v1/hooks` `tool_call` 평가 후 `refuse`면 Claude/Codex 공통 `permissionDecision: deny` 반환, `user_prompt_submit`의 `start` refuse는 prompt block
+- [x] `post_tool_use` 도구 이벤트 기록, `session_end` 비용/도구/성공 여부 전송 및 상태 정리, 서비스 장애 시 fail-open(exit 0)
+- [x] 테스트 `integrations/hooks/test_harness_hook.py` 4개 추가, README 작성
+- [x] 로컬 설치 및 설정 연결: `~/.config/harness-service/hooks/harness_hook.py`, `~/.claude/settings.json`, `~/.codex/hooks.json`, `~/.codex/config.toml` trust hash, 기존 Claude plugin `session-start.sh` 중복 recall 비활성화
+- [x] adapter 등록: `claude`, `codex`, `opencode`(tell/refuse_call) 및 `/v1/hooks` 200 확인
+- 검증: `python3 -m unittest integrations/hooks/test_harness_hook.py -v` 4 passed; 실제 서비스 대상 Claude/Codex `pre_tool_use` exit 0; `codex mcp get harness-service`/`codex mcp list`로 config 파싱 확인.
+- 남은 한계: Claude/Codex 앱 내부 실제 세션 E2E는 앱 재시작 후 확인 필요, recall 주입은 `HARNESS_RECALL_INJECT=1` opt-in, trust hash는 Codex 0.180 정규화 규칙으로 계산(버전 업 시 재확인 필요).

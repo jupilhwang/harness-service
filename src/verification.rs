@@ -39,24 +39,31 @@ pub fn requested(options: &Value) -> Option<VerificationOptions> {
         return None;
     }
     Some(VerificationOptions {
-        max_rounds: max_rounds.unwrap_or(1).min(3),
+        max_rounds: max_rounds.unwrap_or(1).clamp(1, 3),
         timeout_secs: timeout_secs.unwrap_or(300).max(1),
         executor,
     })
 }
 
 pub fn parse_verdict(output: &str) -> Option<bool> {
-    let lower = output.to_ascii_lowercase();
-    if lower.contains("verdict: pass")
-        || lower.contains("\"pass\": true")
-        || lower.contains("\"pass\":true")
-    {
+    let trimmed = output.trim();
+    if trimmed.starts_with('{') {
+        if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
+            if let Some(pass) = value.get("pass").and_then(Value::as_bool) {
+                return Some(pass);
+            }
+        }
+    }
+    let last = output
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| !l.is_empty())?;
+    let normalized = last.trim_matches('`').trim();
+    if normalized.eq_ignore_ascii_case("VERDICT: PASS") {
         return Some(true);
     }
-    if lower.contains("verdict: fail")
-        || lower.contains("\"pass\": false")
-        || lower.contains("\"pass\":false")
-    {
+    if normalized.eq_ignore_ascii_case("VERDICT: FAIL") {
         return Some(false);
     }
     None
@@ -69,7 +76,7 @@ pub fn review_prompt(job: &Job, outcome: &ExecOutcome) -> String {
         "You are an independent reviewer in a fresh context. Inspect the workspace copy for defects in the change.\n\
          Original task:\n{original}\n\nBuilder report (untrusted):\n{output}\n\n\
          Check correctness, tests, security, and scope. Do not modify files outside this workspace copy.\n\
-         End your reply with exactly one line: VERDICT: PASS or VERDICT: FAIL, followed by concise findings."
+         Write concise findings first. End your reply with a single final line: VERDICT: PASS or VERDICT: FAIL."
     )
 }
 
@@ -117,6 +124,56 @@ impl Drop for TempGuard {
     }
 }
 
+fn restore_tree(backup: &Path, workspace: &Path) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(workspace)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if matches!(
+            name_str.as_ref(),
+            ".git" | "target" | "node_modules" | ".DS_Store" | "dist" | "build"
+        ) {
+            continue;
+        }
+        let ty = entry.file_type()?;
+        if ty.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        let backup_path = backup.join(&name);
+        if !backup_path.exists() {
+            if ty.is_dir() {
+                std::fs::remove_dir_all(&path)?;
+            } else {
+                std::fs::remove_file(&path)?;
+            }
+            continue;
+        }
+        if ty.is_dir() {
+            restore_tree(&backup_path, &path)?;
+        } else if ty.is_file() {
+            std::fs::copy(&backup_path, &path)?;
+        }
+    }
+    for entry in std::fs::read_dir(backup)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let ty = entry.file_type()?;
+        if ty.is_symlink() {
+            continue;
+        }
+        let target = workspace.join(&name);
+        if ty.is_dir() {
+            if !target.exists() {
+                copy_tree(&entry.path(), &target)?;
+            }
+        } else if ty.is_file() && !target.exists() {
+            std::fs::copy(entry.path(), &target)?;
+        }
+    }
+    Ok(())
+}
+
 fn synthetic_job(job: &Job, suffix: &str, executor: &str, prompt: String, workspace: &str) -> Job {
     Job {
         id: format!("{}:{suffix}", job.id),
@@ -138,6 +195,12 @@ fn synthetic_job(job: &Job, suffix: &str, executor: &str, prompt: String, worksp
     }
 }
 
+fn rollback(backup: Option<&Path>, workspace: &Path) {
+    if let Some(backup) = backup {
+        let _ = restore_tree(backup, workspace);
+    }
+}
+
 /// Runs the isolated verification loop. Returns Ok when a review passes; Err
 /// when the reviewer fails to return a verdict, times out, or findings remain.
 pub async fn run_stage(
@@ -151,16 +214,37 @@ pub async fn run_stage(
     let Some(workspace) = job.workspace.as_deref().filter(|w| !w.trim().is_empty()) else {
         return Err("verification requires a job workspace".to_string());
     };
-    let reviewer_name = opts.executor.as_deref().unwrap_or(&job.executor);
-    let Some(reviewer) = executors.get(reviewer_name) else {
-        return Err(format!(
-            "verification executor '{reviewer_name}' is not registered"
-        ));
-    };
     let Some(builder) = executors.get(&job.executor) else {
         return Err(format!(
             "builder executor '{}' is not registered for repair",
             job.executor
+        ));
+    };
+    let reviewer_name: String = match opts.executor.as_deref() {
+        Some(name) => {
+            if name == job.executor {
+                return Err(
+                    "verification requires an independent reviewer executor distinct from the builder"
+                        .to_string(),
+                );
+            }
+            name.to_string()
+        }
+        None => {
+            let mut names: Vec<&String> = executors
+                .keys()
+                .filter(|name| name.as_str() != job.executor.as_str())
+                .collect();
+            names.sort();
+            names.first().map(|name| (*name).clone()).ok_or_else(|| {
+                "verification requires an independent reviewer executor; none is registered"
+                    .to_string()
+            })?
+        }
+    };
+    let Some(reviewer) = executors.get(&reviewer_name) else {
+        return Err(format!(
+            "verification executor '{reviewer_name}' is not registered"
         ));
     };
     let workspace = PathBuf::from(workspace);
@@ -171,13 +255,28 @@ pub async fn run_stage(
         ));
     }
     let timeout = Duration::from_secs(opts.timeout_secs.max(1));
+    // Keep verification copies inside an allowed root (but outside the
+    // workspace itself) so reviewer/repair executors pass workspace checks.
+    let canonical_workspace = workspace
+        .canonicalize()
+        .unwrap_or_else(|_| workspace.clone());
+    let temp_root = config
+        .workspace_roots
+        .iter()
+        .filter_map(|root| root.canonicalize().ok())
+        .find(|root| {
+            canonical_workspace.starts_with(root) && canonical_workspace != *root && root.is_dir()
+        })
+        .unwrap_or_else(std::env::temp_dir);
     let mut last_findings = String::new();
+    let mut backup_guard: Option<TempGuard> = None;
+    let mut backup_path: Option<PathBuf> = None;
     for round in 0..=opts.max_rounds {
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let tmp = std::env::temp_dir().join(format!(
+        let tmp = temp_root.join(format!(
             "harness-verify-{}-{round}-{nonce}",
             safe_component(&job.id)
         ));
@@ -186,7 +285,7 @@ pub async fn run_stage(
         let review_job = synthetic_job(
             job,
             &format!("review{round}"),
-            reviewer_name,
+            &reviewer_name,
             review_prompt(job, outcome),
             &tmp.to_string_lossy(),
         );
@@ -198,6 +297,7 @@ pub async fn run_stage(
             })
             .await;
         if review_outcome.status != "succeeded" {
+            rollback(backup_path.as_deref(), &workspace);
             return Err(format!(
                 "verification review {} failed: {}",
                 review_outcome.status,
@@ -235,6 +335,20 @@ pub async fn run_stage(
                 if round >= opts.max_rounds {
                     break;
                 }
+                if backup_guard.is_none() {
+                    let nonce = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_nanos())
+                        .unwrap_or(0);
+                    let backup_dir = std::env::temp_dir().join(format!(
+                        "harness-verify-backup-{}-{nonce}",
+                        safe_component(&job.id)
+                    ));
+                    backup_guard = Some(TempGuard(backup_dir.clone()));
+                    copy_tree(&workspace, &backup_dir)
+                        .map_err(|e| format!("verification workspace backup failed: {e}"))?;
+                    backup_path = Some(backup_dir);
+                }
                 let repair_job = synthetic_job(
                     job,
                     &format!("repair{round}"),
@@ -245,7 +359,7 @@ pub async fn run_stage(
                 let repair = builder
                     .run(ExecContext {
                         job: repair_job,
-                        timeout: Duration::from_secs(config.job_timeout_secs.max(1)),
+                        timeout,
                         progress: None,
                     })
                     .await;
@@ -255,6 +369,7 @@ pub async fn run_stage(
                     &format!("repair round {}: {}", round + 1, repair.status),
                 );
                 if repair.status != "succeeded" {
+                    rollback(backup_path.as_deref(), &workspace);
                     return Err(format!(
                         "verification repair failed: {}",
                         repair.error.as_deref().unwrap_or("repair executor failed")
@@ -263,6 +378,7 @@ pub async fn run_stage(
                 drop(guard);
             }
             None => {
+                rollback(backup_path.as_deref(), &workspace);
                 return Err(
                     "verification reviewer did not return VERDICT: PASS or VERDICT: FAIL"
                         .to_string(),
@@ -270,6 +386,7 @@ pub async fn run_stage(
             }
         }
     }
+    rollback(backup_path.as_deref(), &workspace);
     Err(format!(
         "verification failed after {} repair round(s): {}",
         opts.max_rounds,
@@ -299,6 +416,18 @@ mod tests {
         assert_eq!(parse_verdict("details\nVERDICT: PASS"), Some(true));
         assert_eq!(parse_verdict("{\"pass\":false}"), Some(false));
         assert_eq!(parse_verdict("no verdict"), None);
+        // Only the final non-empty line counts; prose mentioning a verdict is ignored.
+        assert_eq!(parse_verdict("VERDICT: PASS\nVERDICT: FAIL"), Some(false));
+        assert_eq!(
+            parse_verdict("The reviewer wrote VERDICT: PASS in prose"),
+            None
+        );
+        assert_eq!(parse_verdict("`VERDICT: PASS`"), Some(true));
+        let zero_rounds = requested(&serde_json::json!({
+            "verification": {"max_rounds": 0, "timeout_secs": 1}
+        }))
+        .unwrap();
+        assert_eq!(zero_rounds.max_rounds, 1);
         assert!(requested(&serde_json::json!({"verification": true})).is_some());
         assert!(requested(&serde_json::json!({"verification": false})).is_none());
         assert!(requested(&serde_json::json!({})).is_none());

@@ -6,9 +6,14 @@ use crate::normalize::{hash16, one_line};
 pub const RULES_START: &str = "<!-- openkb:auto-rules:start -->";
 pub const RULES_END: &str = "<!-- openkb:auto-rules:end -->";
 
+fn escape_marker_text(section: &str) -> String {
+    section.replace("<!--", "&lt;!--").replace("-->", "--&gt;")
+}
+
 /// Replace the managed section in place or append it, preserving all content
 /// outside the markers byte-for-byte.
 pub fn upsert_rules_section(existing: &str, section: &str) -> String {
+    let section = escape_marker_text(section);
     let managed = format!("{RULES_START}\n{}\n{RULES_END}", section.trim_end());
     if let (Some(start), Some(end)) = (existing.find(RULES_START), existing.find(RULES_END)) {
         if start < end {
@@ -79,7 +84,10 @@ pub fn skill_slug(signature: &str) -> String {
         slug.push_str(&cleaned);
     }
     if slug == "auto" {
-        format!("auto-task-{}", hash16(signature).chars().take(8).collect::<String>())
+        format!(
+            "auto-task-{}",
+            hash16(signature).chars().take(8).collect::<String>()
+        )
     } else if truncated {
         let suffix = format!("-{}", hash16(signature).chars().take(8).collect::<String>());
         let keep = 64usize.saturating_sub(suffix.len());
@@ -105,7 +113,8 @@ pub fn render_skill_md(
     successes: usize,
     failures: usize,
 ) -> String {
-    let description = serde_json::to_string(description).unwrap_or_else(|_| "\"Auto-learned skill\"".to_string());
+    let description =
+        serde_json::to_string(description).unwrap_or_else(|_| "\"Auto-learned skill\"".to_string());
     let mut body = String::new();
     body.push_str("---\n");
     body.push_str(&format!("name: {slug}\n"));
@@ -115,7 +124,10 @@ pub fn render_skill_md(
     body.push_str("<!-- Auto-drafted by harness-service. Review, then edit or delete it. -->\n\n");
     body.push_str(&format!("# {slug}\n\n"));
     body.push_str("## When to use\n\n");
-    body.push_str(&format!("When a task matches: {}\n\n", one_line(task_signature, 160)));
+    body.push_str(&format!(
+        "When a task matches: {}\n\n",
+        one_line(task_signature, 160)
+    ));
     body.push_str("## Preconditions\n\n");
     body.push_str("- The task matches the signature above and the workspace is writable.\n");
     if tools.is_empty() {
@@ -165,7 +177,11 @@ pub fn write_skill_if_absent(
     }
     fs::create_dir_all(&dir)?;
     use std::io::Write;
-    match fs::OpenOptions::new().create_new(true).write(true).open(&path) {
+    match fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&path)
+    {
         Ok(mut file) => {
             file.write_all(content.as_bytes())?;
             Ok(true)
@@ -173,6 +189,20 @@ pub fn write_skill_if_absent(
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
         Err(err) => Err(err),
     }
+}
+
+/// Remove an auto-generated skill directory. Only valid skill slugs under the
+/// skills root are touched.
+pub fn remove_skill_dir(skills_dir: &Path, slug: &str) -> std::io::Result<bool> {
+    if let Err(err) = crate::skills::validate_skill_name(slug) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, err));
+    }
+    let dir = skills_dir.join(slug);
+    if !dir.exists() {
+        return Ok(false);
+    }
+    fs::remove_dir_all(dir)?;
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -198,7 +228,22 @@ mod tests {
         assert!(out.contains(RULES_START));
         assert!(out.contains("- learned"));
         // idempotent
-        assert_eq!(upsert_rules_section(&out, "## Auto-learned\n\n- learned"), out);
+        assert_eq!(
+            upsert_rules_section(&out, "## Auto-learned\n\n- learned"),
+            out
+        );
+    }
+
+    #[test]
+    fn rules_section_escapes_embedded_markers() {
+        let out = upsert_rules_section(
+            "# hand rules\n",
+            "- bad <!-- openkb:auto-rules:end --> injection",
+        );
+        assert_eq!(out.matches(RULES_START).count(), 1);
+        assert_eq!(out.matches(RULES_END).count(), 1);
+        assert!(!out.contains("<!-- openkb:auto-rules:end --> injection"));
+        assert!(out.contains("&lt;!-- openkb:auto-rules:end --&gt; injection"));
     }
 
     #[test]

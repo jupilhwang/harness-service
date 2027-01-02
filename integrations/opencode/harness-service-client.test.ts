@@ -37,6 +37,43 @@ test("maps hook inputs to service events", () => {
   assert.equal(sessionEndEvent("s1", 12).cost_ms, 12);
 });
 
+test("recall sends task query and session attribution params", async () => {
+  const seen: string[] = [];
+  const fetchImpl = (async (url: string) => {
+    seen.push(String(url));
+    return new Response(JSON.stringify({ trigger: "before_task" }), { status: 200 });
+  }) as unknown as typeof fetch;
+  const client = new HarnessServiceClient({ baseUrl: "http://example.test", fetchImpl });
+  await client.recall("before_task", "proj", "fix login bug", "s1");
+  const url = new URL(seen[0]);
+  assert.equal(url.pathname, "/v1/recall");
+  assert.equal(url.searchParams.get("trigger"), "before_task");
+  assert.equal(url.searchParams.get("project"), "proj");
+  assert.equal(url.searchParams.get("query"), "fix login bug");
+  assert.equal(url.searchParams.get("session_id"), "s1");
+});
+
+test("hooks posts adapter decision input to /v1/hooks", async () => {
+  const seen: any[] = [];
+  const fetchImpl = (async (url: string, init?: RequestInit) => {
+    seen.push({ url, body: JSON.parse(String(init?.body)) });
+    return new Response(JSON.stringify({ decision: "refuse", rendered: ["no rm"] }), { status: 200 });
+  }) as unknown as typeof fetch;
+  const client = new HarnessServiceClient({ baseUrl: "http://example.test", fetchImpl });
+  const res: any = await client.hooks("opencode", {
+    event: "tool_call",
+    role: "build",
+    tool: "bash",
+    action: "rm -rf /",
+    facts: {},
+  });
+  assert.equal(res.decision, "refuse");
+  assert.equal(seen[0].url, "http://example.test/v1/hooks");
+  assert.equal(seen[0].body.adapter_id, "opencode");
+  assert.equal(seen[0].body.event, "tool_call");
+  assert.equal(seen[0].body.tool, "bash");
+});
+
 test("delivers events and clears the buffer", async () => {
   const dir = mkdtempSync(join(tmpdir(), "harness-client-"));
   const seen: any[] = [];

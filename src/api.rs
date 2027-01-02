@@ -84,12 +84,23 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         )
         .layer(middleware::from_fn_with_state(state.clone(), require_auth));
 
+    let dashboard = Router::new()
+        .route("/dashboard", get(crate::dashboard::dashboard_page))
+        .layer(middleware::from_fn_with_state(state.clone(), require_auth));
+
     Router::new()
         .route("/health", get(health))
-        .route("/dashboard", get(crate::dashboard::dashboard_page))
+        .merge(dashboard)
         .merge(mcp)
         .nest("/v1", v1)
         .with_state(state)
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 async fn require_auth(State(state): State<Arc<AppState>>, req: Request, next: Next) -> Response {
@@ -103,7 +114,8 @@ async fn require_auth(State(state): State<Arc<AppState>>, req: Request, next: Ne
             .headers()
             .get("x-api-token")
             .and_then(|v| v.to_str().ok());
-        let ok = provided == Some(expected) || alt == Some(expected);
+        let ok = provided.is_some_and(|p| constant_time_eq(p.as_bytes(), expected.as_bytes()))
+            || alt.is_some_and(|p| constant_time_eq(p.as_bytes(), expected.as_bytes()));
         if !ok {
             return (
                 StatusCode::UNAUTHORIZED,
@@ -141,13 +153,25 @@ struct RecallQuery {
     trigger: String,
     #[serde(default)]
     project: Option<String>,
+    #[serde(default)]
+    query: Option<String>,
+    #[serde(default)]
+    session_id: Option<String>,
 }
 
 async fn get_recall(
     State(state): State<Arc<AppState>>,
     Query(q): Query<RecallQuery>,
 ) -> Result<Json<Value>, ApiError> {
-    match engine::recall(&state, &q.trigger, q.project.as_deref()).await {
+    match engine::recall_with_query_session(
+        &state,
+        &q.trigger,
+        q.project.as_deref(),
+        q.query.as_deref(),
+        q.session_id.as_deref(),
+    )
+    .await
+    {
         Ok(v) => Ok(Json(v)),
         Err(err) => {
             if err.starts_with("invalid trigger") {
@@ -561,7 +585,8 @@ async fn collector_refresh(State(state): State<Arc<AppState>>) -> Result<Json<Va
 }
 
 async fn skills_get(State(state): State<Arc<AppState>>) -> Result<Json<Value>, ApiError> {
-    let skills = crate::registry::list_skills(&state.config).map_err(|err| api_err(500, err))?;
+    let skills =
+        crate::registry::list_skills(&state.db, &state.config).map_err(|err| api_err(500, err))?;
     let issues = crate::registry::validate_skills(&state.db, &state.config);
     Ok(Json(
         json!({"status": "ok", "skills": skills, "issues": issues}),
@@ -775,10 +800,16 @@ async fn hooks_evaluate(
 ) -> Result<Json<Value>, ApiError> {
     let manifest = crate::adapter::get(&state.db, &req.adapter_id)
         .ok_or_else(|| api_err(404, format!("adapter '{}' not registered", req.adapter_id)))?;
-    let packs = crate::rulepack::trusted_packs(&state.db);
-    let evaluation = crate::rulepack::evaluate(&packs, &req.eval.input);
+    let mode = req.eval.mode.as_deref().unwrap_or("active");
+    let result = crate::lifecycle::evaluate(
+        &state.db,
+        &req.eval.input,
+        mode,
+        req.eval.outcome.as_deref(),
+    )
+    .map_err(|e| api_err(500, e))?;
     let mut missing = Vec::new();
-    for matched in &evaluation.matches {
+    for matched in &result.delivered {
         let capability =
             crate::adapter::capability_for_match(&req.eval.input.event, &matched.action);
         if !manifest.capabilities.supports(capability) {
@@ -794,14 +825,6 @@ async fn hooks_evaluate(
             Json(json!({"error": "adapter capability check failed", "errors": missing})),
         ));
     }
-    let mode = req.eval.mode.as_deref().unwrap_or("active");
-    let result = crate::lifecycle::evaluate(
-        &state.db,
-        &req.eval.input,
-        mode,
-        req.eval.outcome.as_deref(),
-    )
-    .map_err(|e| api_err(500, e))?;
     let rendered = crate::rulepack::render_templates(&result.delivered, &req.eval.input.facts);
     Ok(Json(json!({
         "status": "ok",

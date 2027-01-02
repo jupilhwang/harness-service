@@ -72,7 +72,10 @@ async fn start_service(cfg: Config) -> (String, Arc<AppState>, reqwest::Client) 
         v.set_sensitive(true);
         headers.insert(reqwest::header::AUTHORIZATION, v);
     }
-    let client = reqwest::Client::builder().default_headers(headers).build().unwrap();
+    let client = reqwest::Client::builder()
+        .default_headers(headers)
+        .build()
+        .unwrap();
     (format!("http://{addr}"), state, client)
 }
 
@@ -133,7 +136,11 @@ async fn http_auth_events_status_and_improve() {
     let (base, _state, client) = start_service(cfg).await;
 
     let unauth = reqwest::Client::new();
-    let resp = unauth.get(format!("{base}/v1/status")).send().await.unwrap();
+    let resp = unauth
+        .get(format!("{base}/v1/status"))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(resp.status(), 401);
 
     let events = json!({
@@ -260,7 +267,10 @@ async fn llm_executor_runs_job_and_is_idempotent() {
 
     let done = wait_job(&client, &base, &id).await;
     assert_eq!(done["job"]["status"], "succeeded");
-    assert!(done["job"]["result"].as_str().unwrap().contains("answer: ping"));
+    assert!(done["job"]["result"]
+        .as_str()
+        .unwrap()
+        .contains("answer: ping"));
     assert!(!done["logs"].as_array().unwrap().is_empty());
 }
 
@@ -320,11 +330,16 @@ async fn opencode_executor_uses_workspace_and_respects_allowlist() {
     let done = wait_job(&client, &base, &id).await;
     assert_eq!(done["job"]["status"], "succeeded");
     let result = done["job"]["result"].as_str().unwrap();
-    assert!(result.contains(&format!("cwd={}", allowed.canonicalize().unwrap().display())));
+    assert!(result.contains(&format!(
+        "cwd={}",
+        allowed.canonicalize().unwrap().display()
+    )));
     assert!(result.contains("args=run fix bug"));
     let logs = done["logs"].as_array().unwrap();
-    assert!(logs.iter().any(|l| l["stream"] == "context"
-        && l["line"].as_str().unwrap().contains("before_task recall:")));
+    assert!(logs
+        .iter()
+        .any(|l| l["stream"] == "context"
+            && l["line"].as_str().unwrap().contains("before_task recall:")));
 }
 
 #[tokio::test]
@@ -451,7 +466,11 @@ async fn running_job_can_be_cancelled_and_validation_errors_are_400() {
 
     let created: Value = client
         .post(format!("{base}/v1/executions"))
-        .json(&json!({"prompt": "long", "executor": "claude"}))
+        .json(&json!({
+            "prompt": "long",
+            "executor": "claude",
+            "workspace": dir.path().to_string_lossy()
+        }))
         .send()
         .await
         .unwrap()
@@ -522,7 +541,9 @@ async fn recall_project_scope_excludes_unrelated_global_blocks() {
     assert_eq!(resp.status(), 200);
 
     let scoped: Value = client
-        .get(format!("{base}/v1/recall?trigger=on_failure&project=harness-service"))
+        .get(format!(
+            "{base}/v1/recall?trigger=on_failure&project=harness-service"
+        ))
         .send()
         .await
         .unwrap()
@@ -603,7 +624,7 @@ async fn mcp_exposes_harness_tools_and_routes_recall_through_service() {
         .post(format!("{base}/mcp"))
         .json(&json!({
             "jsonrpc": "2.0", "id": 4, "method": "tools/call",
-            "params": {"name": "harness_traverse", "arguments": {"label": "missing-label", "depth": 2}}
+            "params": {"name": "harness_traverse", "arguments": {"label": "missing-label", "depth": 2, "project": "harness-service", "relation": " evidenced_by "}}
         }))
         .send()
         .await
@@ -615,6 +636,9 @@ async fn mcp_exposes_harness_tools_and_routes_recall_through_service() {
     let traverse_text = traverse["result"]["content"][0]["text"].as_str().unwrap();
     let traverse_parsed: Value = serde_json::from_str(traverse_text).unwrap();
     assert!(traverse_parsed["results"].is_array());
+    assert_eq!(traverse_parsed["project"], "harness-service");
+    assert_eq!(traverse_parsed["relation"], "evidenced_by");
+    assert_eq!(traverse_parsed["count"], 0);
 }
 
 async fn fake_openkb_mcp(headers: HeaderMap, Json(body): Json<Value>) -> Response {
@@ -684,7 +708,9 @@ async fn mcp_proxies_openkb_with_session_and_merges_tools() {
         .await
         .unwrap();
     assert_eq!(
-        init.headers().get("mcp-session-id").and_then(|v| v.to_str().ok()),
+        init.headers()
+            .get("mcp-session-id")
+            .and_then(|v| v.to_str().ok()),
         Some("fake-session")
     );
     let init_body: Value = init.json().await.unwrap();
@@ -758,9 +784,17 @@ async fn dashboard_page_and_overview_report_all_subsystems() {
     cfg.compute_runtime = "false".into();
     let (base, state, client) = start_service(cfg).await;
 
-    let page = client.get(format!("{base}/dashboard")).send().await.unwrap();
+    let page = client
+        .get(format!("{base}/dashboard"))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(page.status(), 200);
-    assert!(page.text().await.unwrap().contains("Harness Service Dashboard"));
+    assert!(page
+        .text()
+        .await
+        .unwrap()
+        .contains("Harness Service Dashboard"));
 
     let overview: Value = client
         .get(format!("{base}/v1/overview"))
@@ -780,7 +814,11 @@ async fn dashboard_page_and_overview_report_all_subsystems() {
     assert_eq!(overview["semantic_spine"]["ontology"]["entity_kinds"], 7);
     assert_eq!(overview["semantic_spine"]["ontology"]["relations"], 6);
     assert!(overview["semantic_spine"]["knowledge_graph"]["evidence_total"].is_number());
-    assert!(overview["semantic_spine"]["context_graph"]["recall_packet_enabled"].as_bool().unwrap());
+    assert!(
+        overview["semantic_spine"]["context_graph"]["recall_packet_enabled"]
+            .as_bool()
+            .unwrap()
+    );
     assert!(overview["semantic_spine"]["procedural_graph"]["promotions_total"].is_number());
     assert!(overview["semantic_spine"]["ai_agent"]["jobs_by_status"].is_object());
     assert!(overview["semantic_spine"]["trace_learn"]["reviews_total"].is_number());
@@ -874,7 +912,10 @@ async fn vault_lint_note_draft_and_analyze_endpoints_work() {
     let job_id = analyzed["job"]["id"].as_str().unwrap();
     let done = wait_job(&client, &base, job_id).await;
     assert_eq!(done["job"]["status"], "succeeded", "done={done}");
-    assert!(done["job"]["result"].as_str().unwrap_or("").contains("VAULT_ANALYSIS"));
+    assert!(done["job"]["result"]
+        .as_str()
+        .unwrap_or("")
+        .contains("VAULT_ANALYSIS"));
 
     let overview: Value = client
         .get(format!("{base}/v1/overview"))
@@ -915,6 +956,11 @@ async fn modulator_inspired_endpoints_work_end_to_end() {
     });
     cfg.llm_base_url = Some(format!("http://{addr}/v1"));
     cfg.llm_model = Some("fake".into());
+    cfg.claude_bin = write_script(
+        dir.path(),
+        "fake-reviewer",
+        "printf 'reviewed\\nVERDICT: PASS\\n'",
+    );
     cfg.features.offload_threshold_chars = 10;
     let workspace = dir.path().join("work");
     fs::create_dir_all(&workspace).unwrap();
@@ -1112,4 +1158,34 @@ async fn modulator_inspired_endpoints_work_end_to_end() {
         report["report"]["recommendation"], "keep",
         "report={report}"
     );
+
+    // Submitting a job with only trial_id auto-assigns a balanced variant and
+    // records the run after execution.
+    let trial_job = client
+        .post(format!("{base}/v1/executions"))
+        .json(&json!({
+            "executor": "llm",
+            "prompt": "trial auto assign",
+            "options": {"trial_id": id}
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(trial_job["job"]["options"]["trial_variant"], "baseline");
+    let trial_job_id = trial_job["job"]["id"].as_str().unwrap().to_string();
+    let done = wait_job(&client, &base, &trial_job_id).await;
+    assert_eq!(done["job"]["status"], "succeeded");
+    let exp_after = client
+        .get(format!("{base}/v1/trials/{id}"))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(exp_after["experiment"]["runs"].as_array().unwrap().len(), 5);
+    assert_eq!(exp_after["experiment"]["runs"][4]["variant"], "baseline");
 }

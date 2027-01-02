@@ -56,7 +56,14 @@ fn cfg(dir: &std::path::Path) -> Config {
     }
 }
 
-fn ev(id: &str, kind: &str, session: Option<&str>, sig: Option<&str>, tool: Option<&str>, err: Option<&str>) -> EventInput {
+fn ev(
+    id: &str,
+    kind: &str,
+    session: Option<&str>,
+    sig: Option<&str>,
+    tool: Option<&str>,
+    err: Option<&str>,
+) -> EventInput {
     EventInput {
         event_id: id.into(),
         kind: kind.into(),
@@ -100,10 +107,20 @@ async fn real_openkb_isolated_promotion_loop() {
     let state = build_state(cfg(dir.path()), kb.clone() as Arc<dyn OpenKb>).unwrap();
 
     // 2 repeated failures -> rule
-    for (i, err) in ["Command failed: exit 101", "Command failed: exit 202"].iter().enumerate() {
+    for (i, err) in ["Command failed: exit 101", "Command failed: exit 202"]
+        .iter()
+        .enumerate()
+    {
         let resp = engine::ingest_events(
             &state,
-            vec![ev(&format!("err{i}"), "tool-error", None, None, Some("bash"), Some(err))],
+            vec![ev(
+                &format!("err{i}"),
+                "tool-error",
+                None,
+                None,
+                Some("bash"),
+                Some(err),
+            )],
         )
         .await;
         assert!(resp.errors.is_empty(), "{:?}", resp.errors);
@@ -112,7 +129,11 @@ async fn real_openkb_isolated_promotion_loop() {
     assert_eq!(report.rules.len(), 1);
     assert!(report.errors.is_empty(), "{:?}", report.errors);
     let label = report.rules[0].label.clone();
-    let stored = kb.memory_get(&label).await.unwrap().expect("rule stored in openkb");
+    let stored = kb
+        .memory_get(&label)
+        .await
+        .unwrap()
+        .expect("rule stored in openkb");
     assert_eq!(stored["outcome"], "pending");
     assert!(stored["verify_by"].as_str().is_some());
     let traversed = kb.traverse(&label, 1, Some("evidenced_by")).await.unwrap();
@@ -130,9 +151,30 @@ async fn real_openkb_isolated_promotion_loop() {
         let resp = engine::ingest_events(
             &state,
             vec![
-                ev(&format!("start{i}"), "session-start", Some(&session), Some("Explain this module"), None, None),
-                ev(&format!("call{i}"), "tool-call", Some(&session), None, Some("read"), None),
-                ev(&format!("end{i}"), "session-end", Some(&session), None, None, None),
+                ev(
+                    &format!("start{i}"),
+                    "session-start",
+                    Some(&session),
+                    Some("Explain this module"),
+                    None,
+                    None,
+                ),
+                ev(
+                    &format!("call{i}"),
+                    "tool-call",
+                    Some(&session),
+                    None,
+                    Some("read"),
+                    None,
+                ),
+                ev(
+                    &format!("end{i}"),
+                    "session-end",
+                    Some(&session),
+                    None,
+                    None,
+                    None,
+                ),
             ],
         )
         .await;
@@ -167,8 +209,17 @@ async fn real_openkb_isolated_promotion_loop() {
     let recall = kb.recall("before_task", None).await.unwrap();
     assert!(recall.is_object());
     let context = engine::recall(&state, "before_task", None).await.unwrap();
-    assert!(context["links"].as_array().unwrap().iter().any(|l| l["from"] == label));
-    assert!(context["packet"]["truth"]["evidence_records"].as_u64().unwrap() >= 4);
+    assert!(context["links"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|l| l["from"] == label));
+    assert!(
+        context["packet"]["truth"]["evidence_records"]
+            .as_u64()
+            .unwrap()
+            >= 4
+    );
     let db_size = fs::metadata(cache.join("memory.sqlite"))
         .map(|m| m.len())
         .unwrap_or(0);

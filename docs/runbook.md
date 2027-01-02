@@ -177,8 +177,8 @@ UpNote는 클라우드 노트 앱이므로 openkb처럼 로컬 Markdown 백링�
 ## Security guardrails (2026-12-30)
 
 - `HARNESS_BIND` must be loopback (`127.x`, `localhost`, `::1`) unless `HARNESS_API_TOKEN` is set; non-loopback without a token fails startup.
-- `HARNESS_WORKSPACE_ROOTS` is a required allowlist for executor workspaces. If unset it defaults to `$HOME`; empty allowlists reject workspace jobs.
-- ACP permission requests default to allow for now. Set job option `"acp_permission": "reject"` (or `"deny"`) to cancel them.
+- `HARNESS_WORKSPACE_ROOTS` is required for executor workspaces. If unset and `$HOME/works` exists it defaults to that directory, otherwise empty and workspace jobs are rejected.
+- ACP `session/request_permission` evaluates the configured approval policy per tool call and fails closed (`ask` cancels unless the job was pre-approved or an explicit allow policy/`acp_permission: "allow"` applies).
 - openkb HTTP binds `127.0.0.1` only, sends no wildcard CORS headers, and optionally requires `Authorization: Bearer <OPENKB_HTTP_TOKEN>` or `x-api-token` when `OPENKB_HTTP_TOKEN` is set.
 
 ## Collector -> openkb 동기화 (2027-01-01)
@@ -194,4 +194,32 @@ UpNote는 클라우드 노트 앱이므로 openkb처럼 로컬 Markdown 백링�
 - 자동 규칙은 raw JSON/소스/skill 덤프를 승격하지 않도록 품질 게이트를 통과한 간결한 실패 줄만 사용하며 절대경로는 `<path>`로 redaction됩니다.
 - `improve --apply`는 현재 유효한 규칙만으로 `AGENTS.md` auto-rules 섹션을 전체 재작성합니다. 오염된 과거 규칙은 결과에서 빠지고 `scheduler:last_run`으로 주기 실행 여부를 확인할 수 있습니다.
 - OpenCode plugin `detectErrorSnippet`은 성공 출력의 일반 문자열/JSON content block을 오류로 오인하지 않고 `Error:`/`error[E...]`/`Command failed`/`FAILED` 등 명시적 실패 줄과 read-only tool 제외를 사용합니다.
+
+## 남은 연결성 과제 해결 (2027-01-03)
+
+- **OpenCode plugin rule hooks**: `session-recall`이 첫 메시지에서 `/v1/hooks`(`event:start`) 결과의 `rendered` 규칙을 recall 컨텍스트와 함께 주입하고, `session-self-improve`의 `session-rule-tool` 훅이 매 `tool.execute.before`에서 `/v1/hooks`(`event:tool_call`)를 호출해 `decision:refuse`면 도구 실행을 차단합니다. adapters가 미등록이면 404를 무시하고 기존 동작으로 폴백합니다. 활성화하려면:
+  ```bash
+  curl -s -X POST http://127.0.0.1:7788/v1/adapters/capabilities \
+    -H "Authorization: Bearer $HARNESS_API_TOKEN" -H 'content-type: application/json' \
+    -d '{"adapter_id":"opencode","adapter_version":"1.0.0","capabilities":{"tell":true,"change_input":true,"change_output":true,"refuse_call":true,"refuse_finish":true,"isolated_review":true,"cancel_observation":false}}'
+  ```
+  이후 규칙 팩을 trust하고 lifecycle을 `pilot`/`active`로 올린 뒤 `/v1/adapters/activate`로 capability를 확인한다.
+- **Trials 자동 배정**: `POST /v1/executions`의 `options.trial_id`만 지정하면 실행 중인 실험에서 run 수가 가장 적은 variant를 자동 배정(`options.trial_variant`)하고 실험 `model`을 job model 기본값으로 채운다. 완료 시 `record_execution`이 run을 기록한다. 명시적 `options.trial_variant`는 검증 후 유지된다.
+- **Vault 문서 프로젝트 매칭**: `recall_documents`는 부분문자열 대신 경로 세그먼트 경계(`/project/`, `/project`, 프로젝트/파일 prefix)로 매칭해 `app`이 `myapp` 문서를 잡지 않는다.
+- **OpenKB watcher 비용**: 변경 감지 시 100ms 디바운스 후 search-root incremental sync를 수행한다. 대형 트리에서 잦은 변경이 있으면 `OPENKB_SEARCH_ROOT`를 저장소 범위로 좁히거나 필요 시 `openkb reindex` 수동 경로를 사용한다(코드 변경 없음, 운영 한계로 유지).
+
+## Claude Code / Codex hooks (2027-01-03)
+
+- 스크립트: `integrations/hooks/harness_hook.py` → `~/.config/harness-service/hooks/harness_hook.py`. 토큰은 `HARNESS_API_TOKEN` 또는 `~/.config/harness-service/token`, 활성 조건은 `HARNESS_SERVICE_URL` 또는 `~/.config/harness-service/enabled` 파일이다. `HARNESS_HOOKS_DISABLED=1`로 전체 비활성화한다.
+- Claude Code: `~/.claude/settings.json`의 `hooks`에 `SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `SessionEnd` 명령을 등록했다. 기존 `~/.claude/plugins/openkb/hooks/session-start.sh`의 중복 recall은 no-op으로 변경했다.
+- Codex: `~/.codex/hooks.json`에 동일 이벤트를 등록하고 `[hooks.state."/Users/jhwang/.codex/hooks.json:<event>:<group>:<handler>"]` trust 항목을 `~/.codex/config.toml`에 추가했다. Codex 버전 업으로 hook 명령이나 timeout이 바뀌면 trusted_hash를 재계산해야 한다.
+- adapter 등록: `claude`, `codex`, `opencode`를 `tell`/`refuse_call` capability로 등록했다. 검증:
+  ```bash
+  python3 -m unittest integrations/hooks/test_harness_hook.py -v
+  # 실제 서비스 대상 pre_tool_use 확인(출력 없음, exit 0)
+  printf '{"session_id":"x","cwd":"/tmp","tool_name":"Bash","tool_input":{"command":"echo ok"}}' \
+    | python3 ~/.config/harness-service/hooks/harness_hook.py claude pre_tool_use
+  ```
+- recall 컨텍스트 주입은 `HARNESS_RECALL_INJECT=1`일 때만 켜진다(기본 꺼짐). 꺼져도 이벤트 수집과 `pre_tool_use` 규칙 차단은 동작한다. 서비스/네트워크 오류는 fail-open(exit 0)이다.
+- Claude/Codex 앱을 재시작해야 새 hooks 설정이 적용된다. 앱 내부 실제 세션 E2E는 아직 미검증이다.
 

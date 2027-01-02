@@ -23,7 +23,9 @@ fn harness_tools() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "trigger": {"type": "string", "enum": ["session_start", "before_task", "before_delegate", "on_failure"]},
-                    "project": {"type": "string"}
+                    "project": {"type": "string"},
+                    "query": {"type": "string"},
+                    "session_id": {"type": "string", "description": "Optional client session id for delivery/usage attribution; report session-end to record outcome."}
                 },
                 "required": ["trigger"]
             }
@@ -51,13 +53,14 @@ fn harness_tools() -> Vec<Value> {
         }),
         json!({
             "name": "harness_traverse",
-            "description": "Traverse openkb graph links from a memory block label.",
+            "description": "Traverse openkb graph links from a memory block label (optionally scoped to a project; global blocks are included).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "label": {"type": "string"},
-                    "depth": {"type": "integer", "minimum": 1},
-                    "relation": {"type": "string"}
+                    "depth": {"type": "integer", "minimum": 1, "maximum": 8},
+                    "relation": {"type": "string"},
+                    "project": {"type": "string"}
                 },
                 "required": ["label"]
             }
@@ -123,8 +126,7 @@ async fn forward(
     let body = if text.trim().is_empty() {
         Value::Null
     } else {
-        serde_json::from_str(&text)
-            .map_err(|e| format!("invalid openkb MCP JSON: {e}"))?
+        serde_json::from_str(&text).map_err(|e| format!("invalid openkb MCP JSON: {e}"))?
     };
     Ok(Forwarded {
         body,
@@ -135,12 +137,11 @@ async fn forward(
 async fn call_harness(state: &AppState, name: &str, args: &Value) -> Value {
     let outcome: Result<Value, String> = match name {
         "harness_recall" => {
-            let trigger = args
-                .get("trigger")
-                .and_then(Value::as_str)
-                .unwrap_or("");
+            let trigger = args.get("trigger").and_then(Value::as_str).unwrap_or("");
             let project = args.get("project").and_then(Value::as_str);
-            engine::recall(state, trigger, project).await
+            let query = args.get("query").and_then(Value::as_str);
+            let session_id = args.get("session_id").and_then(Value::as_str);
+            engine::recall_with_query_session(state, trigger, project, query, session_id).await
         }
         "openkb_memory" => {
             let trigger = args
@@ -148,10 +149,13 @@ async fn call_harness(state: &AppState, name: &str, args: &Value) -> Value {
                 .and_then(Value::as_str)
                 .unwrap_or("session_start");
             let project = args.get("project").and_then(Value::as_str);
-            engine::recall(state, trigger, project).await
+            let query = args.get("query").and_then(Value::as_str);
+            let session_id = args.get("session_id").and_then(Value::as_str);
+            engine::recall_with_query_session(state, trigger, project, query, session_id).await
         }
-        "harness_status" => engine::status(state)
-            .and_then(|v| serde_json::to_value(v).map_err(|e| e.to_string())),
+        "harness_status" => {
+            engine::status(state).and_then(|v| serde_json::to_value(v).map_err(|e| e.to_string()))
+        }
         "harness_improve" => {
             let apply = args.get("apply").and_then(Value::as_bool).unwrap_or(false);
             engine::run_improve(state, apply)
@@ -181,17 +185,29 @@ async fn call_harness(state: &AppState, name: &str, args: &Value) -> Value {
                         .get("depth")
                         .and_then(Value::as_u64)
                         .unwrap_or(2)
-                        .clamp(1, 10) as u32;
-                    let relation = args.get("relation").and_then(Value::as_str);
+                        .clamp(1, 8) as u32;
+                    let relation = args
+                        .get("relation")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|r| !r.is_empty());
+                    let project = args
+                        .get("project")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|p| !p.is_empty());
                     state
                         .openkb
-                        .traverse(label, depth, relation)
+                        .traverse_scoped(label, depth, relation, project)
                         .await
                         .map(|items| {
+                            let count = items.len();
                             json!({
                                 "label": label,
                                 "depth": depth,
                                 "relation": relation,
+                                "project": project,
+                                "count": count,
                                 "results": items,
                             })
                         })

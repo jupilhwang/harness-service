@@ -168,7 +168,9 @@ async fn repeated_errors_promote_idempotently_with_markers_and_review() {
     assert_eq!(dry.rules.len(), 1);
     assert!(!dry.rules[0].written);
     assert_eq!(kb.count(), 2); // only error-event blocks
-    assert!(!fs::read_to_string(agents.join("AGENTS.md")).unwrap().contains("auto-rules"));
+    assert!(!fs::read_to_string(agents.join("AGENTS.md"))
+        .unwrap()
+        .contains("auto-rules"));
 
     let applied = engine::run_improve(&state, true).await.unwrap();
     assert_eq!(applied.rules.len(), 1);
@@ -197,7 +199,10 @@ async fn repeated_errors_promote_idempotently_with_markers_and_review() {
     assert!(!rerun.rules[0].written);
     assert!(!rerun.rules_file_updated);
     assert_eq!(kb.count(), count_before);
-    assert_eq!(fs::read_to_string(agents.join("AGENTS.md")).unwrap(), text_before);
+    assert_eq!(
+        fs::read_to_string(agents.join("AGENTS.md")).unwrap(),
+        text_before
+    );
     assert_eq!(state.db.list_reviews("pending").unwrap().len(), 1);
 
     // review outcome propagates to openkb + promotion
@@ -207,7 +212,16 @@ async fn repeated_errors_promote_idempotently_with_markers_and_review() {
         .unwrap();
     assert_eq!(updated.outcome, "passed");
     assert_eq!(kb.get_sync(&label).unwrap()["outcome"], "passed");
-    assert_eq!(state.db.get_promotion(&label).unwrap().unwrap().outcome.as_deref(), Some("passed"));
+    assert_eq!(
+        state
+            .db
+            .get_promotion(&label)
+            .unwrap()
+            .unwrap()
+            .outcome
+            .as_deref(),
+        Some("passed")
+    );
 }
 
 #[tokio::test]
@@ -232,7 +246,10 @@ async fn repeated_success_traces_create_skill_draft_once() {
     let dry = engine::run_improve(&state, false).await.unwrap();
     assert_eq!(dry.skills.len(), 1);
     assert!(!dry.skills[0].created);
-    assert!(!dir.path().join("agents/skills/auto-fix-the-login-bug/SKILL.md").exists());
+    assert!(!dir
+        .path()
+        .join("agents/skills/auto-fix-the-login-bug/SKILL.md")
+        .exists());
 
     let applied = engine::run_improve(&state, true).await.unwrap();
     assert_eq!(applied.skills.len(), 1);
@@ -243,7 +260,9 @@ async fn repeated_success_traces_create_skill_draft_once() {
     assert!(path.exists());
     let content = fs::read_to_string(&path).unwrap();
     assert!(content.contains("name: auto-fix-the-login-bug"));
-    let draft = kb.get_sync(&format!("SkillDraft_{slug}")).expect("draft block");
+    let draft = kb
+        .get_sync(&format!("SkillDraft_{slug}"))
+        .expect("draft block");
     assert_eq!(draft["outcome"], "pending");
     assert_eq!(state.db.list_reviews("pending").unwrap().len(), 1);
 
@@ -280,7 +299,10 @@ async fn existing_manual_auto_skill_is_never_overwritten_or_claimed() {
     assert_eq!(report.skills.len(), 1);
     assert!(report.skills[0].collision);
     assert!(!report.skills[0].created);
-    assert_eq!(fs::read_to_string(manual_dir.join("SKILL.md")).unwrap(), "manual skill");
+    assert_eq!(
+        fs::read_to_string(manual_dir.join("SKILL.md")).unwrap(),
+        "manual skill"
+    );
     assert!(kb.get_sync("SkillDraft_auto-manual-skill").is_none());
     assert!(state.db.list_reviews("pending").unwrap().is_empty());
 }
@@ -289,7 +311,10 @@ async fn existing_manual_auto_skill_is_never_overwritten_or_claimed() {
 async fn user_correction_events_count_toward_error_rules() {
     let dir = tempfile::tempdir().unwrap();
     let (state, _kb) = build(dir.path());
-    for (i, msg) in ["no, use tabs at line 10", "no, use tabs at line 20"].iter().enumerate() {
+    for (i, msg) in ["no, use tabs at line 10", "no, use tabs at line 20"]
+        .iter()
+        .enumerate()
+    {
         let ev = EventInput {
             event_id: format!("corr{i}"),
             kind: "user-correction".into(),

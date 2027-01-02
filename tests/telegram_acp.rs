@@ -58,7 +58,10 @@ fn base_config(dir: &std::path::Path) -> Config {
 
 fn write_fake_opencode(dir: &std::path::Path, trace: &std::path::Path) -> String {
     let script_path = dir.join("fake-opencode.py");
-    let trace_s = trace.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"");
+    let trace_s = trace
+        .to_string_lossy()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"");
     let script = format!(
         r#"#!/usr/bin/env python3
 import sys, json, time
@@ -271,6 +274,8 @@ async fn telegram_prompt_streams_deepseek_session_and_resumes() {
     cfg.telegram_allowlist = vec![111];
     cfg.telegram_chat_id = Some(111);
     cfg.workspace_roots = vec![ws.clone()];
+    cfg.features.approval_policy_json =
+        r#"[{"executor":"opencode","tool":"*","action":"*","decision":"allow"}]"#.into();
 
     let kb = Arc::new(MemoryOpenKb::default());
     let state = build_state(cfg, kb as Arc<dyn OpenKb>).unwrap();
@@ -282,22 +287,23 @@ async fn telegram_prompt_streams_deepseek_session_and_resumes() {
     }));
 
     for _ in 0..200 {
-        if state
-            .db
-            .list_jobs(20)
-            .unwrap()
-            .iter()
-            .any(|j| j.executor == "opencode" && j.prompt == "first question" && j.status == "succeeded")
-        {
+        if state.db.list_jobs(20).unwrap().iter().any(|j| {
+            j.executor == "opencode" && j.prompt == "first question" && j.status == "succeeded"
+        }) {
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     let jobs = state.db.list_jobs(20).unwrap();
-    if !jobs.iter().any(|j| j.prompt == "first question" && j.status == "succeeded") {
+    if !jobs
+        .iter()
+        .any(|j| j.prompt == "first question" && j.status == "succeeded")
+    {
         panic!(
             "first job failed: {:?}\ntrace={:?}\nsent={:?}",
-            jobs.iter().map(|j| (&j.status, &j.error)).collect::<Vec<_>>(),
+            jobs.iter()
+                .map(|j| (&j.status, &j.error))
+                .collect::<Vec<_>>(),
             fs::read_to_string(&trace).unwrap_or_default(),
             mock.sent.lock().unwrap()
         );
@@ -349,7 +355,10 @@ async fn telegram_prompt_streams_deepseek_session_and_resumes() {
     drop(edits);
     drop(sent);
 
-    wait_until("setMyCommands called", || !mock.commands.lock().unwrap().is_empty()).await;
+    wait_until("setMyCommands called", || {
+        !mock.commands.lock().unwrap().is_empty()
+    })
+    .await;
     let commands = mock.commands.lock().unwrap();
     let names: Vec<String> = commands[0]
         .pointer("/commands")
@@ -368,12 +377,19 @@ async fn telegram_prompt_streams_deepseek_session_and_resumes() {
         .lines()
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
-    assert!(trace_lines.iter().any(|v| v["event"] == "model" && v["value"] == "opencode-go/deepseek-v4.1-flash"));
-    assert!(trace_lines.iter().any(|v| v["event"] == "model"
-        && v["configId"] == "effort"
-        && v["value"] == "high"));
-    assert!(trace_lines.iter().any(|v| v["event"] == "permission_reply"
-        && v.pointer("/result/outcome/optionId").and_then(Value::as_str) == Some("allow_once")));
+    assert!(trace_lines
+        .iter()
+        .any(|v| v["event"] == "model" && v["value"] == "opencode-go/deepseek-v4.1-flash"));
+    assert!(trace_lines
+        .iter()
+        .any(|v| v["event"] == "model" && v["configId"] == "effort" && v["value"] == "high"));
+    assert!(
+        trace_lines.iter().any(|v| v["event"] == "permission_reply"
+            && v.pointer("/result/outcome/optionId")
+                .and_then(Value::as_str)
+                == Some("allow_once")),
+        "trace={trace_lines:?}"
+    );
 
     // 두 번째 메시지는 이전 세션 ses_fake_1을 resume 해야 한다.
     mock.queue.lock().unwrap().push(json!({
@@ -388,7 +404,13 @@ async fn telegram_prompt_streams_deepseek_session_and_resumes() {
             .any(|v| v["event"] == "resume" && v["sessionId"] == "ses_fake_1")
     })
     .await;
-    assert!(state.db.get_telegram_session(111, &ws.to_string_lossy()).unwrap() == Some("ses_fake_1".into()));
+    assert!(
+        state
+            .db
+            .get_telegram_session(111, &ws.to_string_lossy())
+            .unwrap()
+            == Some("ses_fake_1".into())
+    );
 
     // 최종 메시지의 "새 세션" 콜백 버튼은 세션을 초기화하고 answerCallbackQuery로 응답한다.
     mock.queue.lock().unwrap().push(json!({
@@ -400,7 +422,11 @@ async fn telegram_prompt_streams_deepseek_session_and_resumes() {
         }
     }));
     wait_until("callback new_session clears session", || {
-        state.db.get_telegram_session(111, &ws.to_string_lossy()).unwrap().is_none()
+        state
+            .db
+            .get_telegram_session(111, &ws.to_string_lossy())
+            .unwrap()
+            .is_none()
     })
     .await;
     wait_until("callback answered", || {
@@ -418,7 +444,12 @@ async fn telegram_prompt_streams_deepseek_session_and_resumes() {
         "message": {"chat": {"id": 222}, "text": "intruder prompt"}
     }));
     tokio::time::sleep(Duration::from_millis(400)).await;
-    assert!(!state.db.list_jobs(50).unwrap().iter().any(|j| j.prompt == "intruder prompt"));
+    assert!(!state
+        .db
+        .list_jobs(50)
+        .unwrap()
+        .iter()
+        .any(|j| j.prompt == "intruder prompt"));
 
     // /new 이후에는 새 세션을 생성한다.
     mock.queue.lock().unwrap().push(json!({
@@ -426,11 +457,12 @@ async fn telegram_prompt_streams_deepseek_session_and_resumes() {
         "message": {"chat": {"id": 111}, "text": "/new"}
     }));
     wait_until("new session confirmation", || {
-        mock.sent
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|(_, b)| b.get("text").and_then(Value::as_str).unwrap_or("").contains("새 OpenCode 세션"))
+        mock.sent.lock().unwrap().iter().any(|(_, b)| {
+            b.get("text")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .contains("새 OpenCode 세션")
+        })
     })
     .await;
     mock.queue.lock().unwrap().push(json!({
@@ -438,9 +470,7 @@ async fn telegram_prompt_streams_deepseek_session_and_resumes() {
         "message": {"chat": {"id": 111}, "text": "after reset"}
     }));
     wait_until("fresh session created after /new", || {
-        fs::read_to_string(&trace)
-            .unwrap()
-            .contains("ses_fake_2")
+        fs::read_to_string(&trace).unwrap().contains("ses_fake_2")
     })
     .await;
     wait_until("after reset job succeeded", || {

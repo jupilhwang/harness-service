@@ -76,8 +76,7 @@ pub fn spawn_poller(state: Arc<AppState>) {
                             continue;
                         }
                         if let Some(stop) = update.get("stopped_message_generation") {
-                            let Some(chat_id) =
-                                stop.pointer("/chat/id").and_then(Value::as_i64)
+                            let Some(chat_id) = stop.pointer("/chat/id").and_then(Value::as_i64)
                             else {
                                 continue;
                             };
@@ -88,7 +87,9 @@ pub fn spawn_poller(state: Arc<AppState>) {
                                 continue;
                             }
                             let draft_id = stop.get("draft_id").and_then(Value::as_i64);
-                            if let Some(job_id) = latest_running_job_for_chat(&state, chat_id, draft_id) {
+                            if let Some(job_id) =
+                                latest_running_job_for_chat(&state, chat_id, draft_id)
+                            {
                                 match state.gateway.cancel_job(&job_id) {
                                     Ok(job) => {
                                         tracing::info!(
@@ -110,20 +111,21 @@ pub fn spawn_poller(state: Arc<AppState>) {
                         let Some(message) = update.get("message") else {
                             continue;
                         };
-                        let Some(chat_id) = message.pointer("/chat/id").and_then(Value::as_i64) else {
+                        let Some(chat_id) = message.pointer("/chat/id").and_then(Value::as_i64)
+                        else {
                             continue;
                         };
                         if !state.config.telegram_allowlist.contains(&chat_id) {
-                            tracing::warn!("[telegram] ignored message from non-allowlisted chat {chat_id}");
+                            tracing::warn!(
+                                "[telegram] ignored message from non-allowlisted chat {chat_id}"
+                            );
                             continue;
                         }
                         let Some(text) = message.get("text").and_then(Value::as_str) else {
                             continue;
                         };
-                        let update_id = update
-                            .get("update_id")
-                            .and_then(Value::as_i64)
-                            .unwrap_or(0);
+                        let update_id =
+                            update.get("update_id").and_then(Value::as_i64).unwrap_or(0);
                         let reply = handle_message(&state, chat_id, text, update_id).await;
                         if let Err(err) = telegram.send_message(chat_id, &reply).await {
                             tracing::warn!("[telegram] send failed: {err}");
@@ -186,13 +188,18 @@ async fn handle_message(state: &Arc<AppState>, chat_id: i64, text: &str, update_
     }
     if trimmed == "/new" {
         return match state.db.clear_telegram_sessions(chat_id) {
-            Ok(_) => "새 OpenCode 세션을 시작합니다. 다음 메시지부터 이전 대화 맥락 없이 실행합니다.".to_string(),
+            Ok(_) => {
+                "새 OpenCode 세션을 시작합니다. 다음 메시지부터 이전 대화 맥락 없이 실행합니다."
+                    .to_string()
+            }
             Err(err) => format!("session reset error: {err}"),
         };
     }
     if trimmed == "/status" {
         return match engine::status(state) {
-            Ok(st) => serde_json::to_string_pretty(&st).unwrap_or_else(|_| "status unavailable".into()),
+            Ok(st) => {
+                serde_json::to_string_pretty(&st).unwrap_or_else(|_| "status unavailable".into())
+            }
             Err(err) => format!("status error: {err}"),
         };
     }
@@ -201,7 +208,15 @@ async fn handle_message(state: &Arc<AppState>, chat_id: i64, text: &str, update_
             Ok(reviews) if reviews.is_empty() => "no pending reviews".to_string(),
             Ok(reviews) => reviews
                 .iter()
-                .map(|r| format!("#{} [{}] {} (due {})", r.id, r.kind, r.title, r.verify_by.clone().unwrap_or_default()))
+                .map(|r| {
+                    format!(
+                        "#{} [{}] {} (due {})",
+                        r.id,
+                        r.kind,
+                        r.title,
+                        r.verify_by.clone().unwrap_or_default()
+                    )
+                })
                 .collect::<Vec<_>>()
                 .join("\n"),
             Err(err) => format!("reviews error: {err}"),
@@ -241,10 +256,7 @@ async fn handle_message(state: &Arc<AppState>, chat_id: i64, text: &str, update_
         return "prompt is empty".to_string();
     }
     // llm/claude/compute-use를 명시한 경우만 그대로 두고, 일반 프롬프트는 OpenCode ACP로 보낸다.
-    let explicit_other = matches!(
-        executor.as_deref(),
-        Some("llm" | "claude" | "compute-use")
-    );
+    let explicit_other = matches!(executor.as_deref(), Some("llm" | "claude" | "compute-use"));
     let (executor, workspace, options) = if explicit_other {
         (executor, workspace, serde_json::json!({}))
     } else {
@@ -285,12 +297,14 @@ async fn handle_message(state: &Arc<AppState>, chat_id: i64, text: &str, update_
         options,
     };
     match state.gateway.submit(req).await {
-        Ok(job) if job.executor == "opencode" && job.status == "queued" => format!(
+        Ok(job) if job.executor == "opencode" && job.status == "queued" => {
+            format!(
             "▶️ Job {} 실행 시작 (model={}, workspace={}). 응답을 이 채팅에 실시간으로 보냅니다.",
             job.id,
             job.options.get("model").and_then(Value::as_str).unwrap_or("default"),
             job.workspace.as_deref().unwrap_or("-"),
-        ),
+        )
+        }
         Ok(job) => format!(
             "Job {} created: executor={} status={}",
             job.id, job.executor, job.status
